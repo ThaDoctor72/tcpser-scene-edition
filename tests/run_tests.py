@@ -13,6 +13,7 @@ byte streams. The pty test needs a pty (macOS/Linux) and is skipped elsewhere.
 import os
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -375,6 +376,19 @@ gate-timeout = 30
             f.write(body)
         rc, out, err = run("check", "--config", bad)
         assert rc == 2 and needle in err, f"{body!r}: rc={rc} err={err[:200]!r}"
+    # a flag set to "no" switches off what the line inherits from the one before
+    two = os.path.join(tmp, "two.conf")
+    with open(two, "w") as f:
+        f.write(f"[line]\nip232 = {vport}\nbackspace-gate = yes\n[line]\nip232 = {free_port()}\nbackspace-gate = no\n")
+    rc, out, err = run("check", "--config", two)
+    lines = [l for l in out.splitlines() if b"baud" in l]
+    assert rc == 0 and len(lines) == 2 and b"BACKSPACE x2" in lines[0] and b"no gate" in lines[1], out[:600]
+    # more lines than tcpser has: an error, not a silent drop of every later option
+    many = []
+    for k in range(17):
+        many += ["-v", str(20000 + k)]
+    rc, out, err = run(*(["check"] + many + ["-p", str(cport), "-x"]))
+    assert rc == 2 and b"too many lines" in err, f"17 lines: rc={rc} {err[:200]!r}"
     rc, out, err = run("check", "--config", os.path.join(tmp, "missing.conf"))
     assert rc == 2 and b"No such file" in err, err[:200]
     # long options on the command line
@@ -796,6 +810,28 @@ def t_allow_api():
         r = post(b"/api/allow/127.0.0.1")
         assert r.startswith(b"HTTP/1.1 200") and b'"changed":true' in r, r[:200]
         assert b'"changed":false' in post(b"/api/allow/127.0.0.1"), "adding twice changed the file again"
+        # CSRF: the guard header must be a real header. A cross-site form post
+        # (text/plain) can put the same line in the BODY; that must not count.
+        r = http(b"POST /api/allow/203.0.113.66 HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 31\r\n\r\nx=1\r\nX-Requested-With: tcpser\r\n")
+        assert r.startswith(b"HTTP/1.1 403"), f"CSRF header smuggled in the body was accepted: {r[:80]!r}"
+        # and a browser that says the request is cross-site is refused even with the header
+        r = post(b"/api/allow/203.0.113.66", b"X-Requested-With: tcpser\r\nOrigin: http://evil.example\r\n")
+        assert r.startswith(b"HTTP/1.1 403"), f"cross-site Origin accepted: {r[:80]!r}"
+        r = post(b"/api/allow/203.0.113.66", b"X-Requested-With: tcpser\r\nSec-Fetch-Site: cross-site\r\n")
+        assert r.startswith(b"HTTP/1.1 403"), f"Sec-Fetch-Site: cross-site accepted: {r[:80]!r}"
+        assert "203.0.113.66" not in open(path).read()
+        r = post(b"/api/allow/127.0.0.1", b"X-Requested-With: tcpser\r\nOrigin: http://localhost\r\nSec-Fetch-Site: same-origin\r\n")
+        assert r.startswith(b"HTTP/1.1 200"), f"same-origin POST refused: {r[:80]!r}"
+        # a request that arrives in two segments is still one request
+        s2 = socket.create_connection(("127.0.0.1", wport))
+        s2.sendall(b"GET /metrics HTTP/1.1\r\n"); time.sleep(0.3); s2.sendall(b"Host: localhost\r\n\r\n")
+        r = rd(s2, 2.0); s2.close()
+        assert r.startswith(b"HTTP/1.1 200"), f"split request refused: {r[:80]!r}"
+        for m in (b"tcpser_connections_total ", b"tcpser_gate_pass_total ", b"tcpser_gate_fail_total ", b"tcpser_bytes_in_total ",
+                  b"tcpser_bytes_out_total ", b"tcpser_uptime_seconds ", b"tcpser_connected ", b'tcpser_line_connected{line="0"} '):
+            assert b"\n" + m in r, f"/metrics is missing {m!r}"
+        r = http(b"HEAD /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert r.startswith(b"HTTP/1.1 200") and r.endswith(b"\r\n\r\n"), f"HEAD returned a body: {r[-60:]!r}"
         text = open(path).read()
         assert text == "# friends\n203.0.113.9\n127.0.0.1\n", f"allowlist file: {text!r}"
         assert b'"allowlist":["203.0.113.9","127.0.0.1"]' in status(), "allowlist missing from /api/status"
@@ -812,6 +848,66 @@ def t_allow_api():
         assert srv.alive()
     finally:
         srv.stop()
+
+
+@test("terminal dashboard (-M) on a pty: pages, resize, arrow keys are not hotkeys, hostile bytes never reach the terminal")
+def t_tui():
+    import pty, fcntl, termios, struct
+    wport, vport, cport = free_port(), free_port(), free_port()
+    tmp = tempfile.mkdtemp(prefix="tcpser-tui-")
+    m, sl = pty.openpty()
+    def size(rows, cols):
+        fcntl.ioctl(m, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    size(45, 140)
+    e = dict(os.environ)
+    e.update(TCPSER_BLOCKLIST=os.path.join(tmp, "bl"), TCPSER_ALLOWLIST=os.path.join(tmp, "al"), TERM="xterm-256color", LANG="en_US.UTF-8")
+    e.setdefault("ASAN_OPTIONS", "halt_on_error=0:detect_leaks=0")
+    p = subprocess.Popen([BIN, "-v", str(vport), "-p", str(cport), "-i", "S0=1", "-M", "-H", str(wport)],
+                         stdin=sl, stdout=sl, stderr=sl, env=e, start_new_session=True)
+    os.close(sl)
+    fcntl.fcntl(m, fcntl.F_SETFL, os.O_NONBLOCK)
+    out = bytearray()
+    def pump(t):
+        end = time.time() + t
+        while time.time() < end:
+            try:
+                out.extend(os.read(m, 65536))
+            except (BlockingIOError, OSError):
+                time.sleep(0.02)
+    try:
+        assert wait_port(wport) and wait_port(cport), "tcpser -M did not start on a pty"
+        pump(0.5)
+        assert b"TCPSER" in out, "no dashboard frame"
+        # hostile request lines: raw ESC, C1 controls as UTF-8, and a truncated UTF-8 lead byte at the cut point
+        for junk in (b"A" * 16 + b"\x1b]0;PWNED\x07\x1b[2J", b"A" * 16 + b"\xc2\x9b31mINJ\xc2\x9d0;T\xc2\x9c", b"C" * 49 + b"\xf0" + b"D" * 40):
+            s = socket.create_connection(("127.0.0.1", wport)); s.sendall(junk + b" / HTTP/1.1\r\nHost: localhost\r\n\r\n"); rd(s, 0.5); s.close()
+        # a call with every byte value in both directions
+        v = socket.create_connection(("127.0.0.1", vport)); time.sleep(0.2)
+        c = socket.create_connection(("127.0.0.1", cport))
+        rd(v, 3.0, until=b"CONNECT")
+        c.sendall(bytes(range(256)) * 2); v.sendall(bytes(range(255)) * 2)
+        pump(0.6)
+        for rows, cols in ((24, 80), (5, 20), (16, 60), (100, 300), (30, 100), (45, 124)):
+            size(rows, cols); os.kill(p.pid, signal.SIGWINCH); pump(0.25)
+        del out[:]
+        os.write(m, b"\x1b[A"); pump(0.5)            # Up arrow: must not be read as ESC, '[', 'A'
+        assert b"ALLOW " not in out, "an arrow key was read as the A hotkey"
+        for k in (b"g", b"g", b"b", b"x", b"n", b"b", b"?", b"s", b"p", b"p", b"p", b"p", b"a", b"n", b"h", b"n", b"\x1bOP", b"7"):
+            os.write(m, k); pump(0.15)
+        c.close(); v.close(); pump(0.6)
+        assert p.poll() is None, "tcpser died under the terminal dashboard"
+        assert b"PWNED" not in out and b"\xc2\x9b" not in out and b"\x1b]" not in out, "caller-controlled control bytes reached the terminal"
+        os.write(m, b"q"); pump(0.3); os.write(m, b"y"); pump(1.0)
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("Q then Y did not quit")
+        pump(0.3)
+        assert not SAN_RE.search(bytes(out)), "sanitizer report:\n" + bytes(out).decode(errors="replace")[-3000:]
+    finally:
+        if p.poll() is None:
+            p.kill(); p.wait()
+        os.close(m)
 
 
 @test("ip232: DCD state is sent to an emulator when it attaches")

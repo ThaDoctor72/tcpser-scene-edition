@@ -400,3 +400,35 @@
             duration, bytes; a scanner while the line waits) beside a LINES
             panel with the eight Hayes modem lights per line (MR TR SD RD OH
             CD AA HS, SD/RD flicker with traffic); ANSI-art title fades
+1.4.4 (review of 2026-12-06)
+  SECURITY: web console: the CSRF guard on the POST actions (hang up,
+            unblock, allow / unallow) accepted "X-Requested-With: tcpser"
+            from the request BODY, so a page on another site could post a
+            plain form to a console running without a token and allowlist
+            its own address (an allowed address skips the gate, the password
+            and the blocklist). Headers are now parsed up to the blank line
+            only, and a POST whose Origin or Sec-Fetch-Site says "another
+            site" is refused
+  SECURITY: terminal dashboard: a string ending in a UTF-8 lead byte made
+            the renderer read past its terminator, and C1 control codes
+            (CSI / OSC as UTF-8) reached the terminal; both could be fed by
+            an unauthenticated HTTP request through the event list. The
+            renderer now validates every sequence, the HTTP parser no longer
+            logs client bytes, and refused requests no longer push real
+            events out of the list
+  FIXES:    deadlock between the dashboard lock and the blocklist lock (a
+            warning logged while the blocklist lock was held, e.g. an invalid
+            TCPSER_BLOCKLIST path or a full table); /metrics was cut off
+            after 511 bytes (gate, byte, uptime and connected metrics were
+            missing); RX and TX totals each counted both directions; a
+            request arriving in two TCP segments got 400; HEAD returned a
+            body; a 17th -d/-v line silently dropped every later option (now
+            an error); "backspace-gate = no" could not switch off an
+            inherited gate (new --no-gate); dashboards now track all 16
+            lines and count bytes per line; arrow and function keys are no
+            longer read as hotkeys in the terminal dashboard; H confirms
+            against the caller it named; keyboard handling runs under the
+            dashboard lock; allowlist rewrite refuses a planted temp file
+  DOCS:     cable diagram: the C64's DTR goes to the PC's DSR input
+  TEST:     CSRF, split request, full /metrics, HEAD, config inheritance,
+            line limit, and a terminal dashboard run on a pty (18 in total)

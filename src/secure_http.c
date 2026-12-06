@@ -84,14 +84,14 @@ int parse_http_request_safe(const char *buffer, size_t buffer_len, http_request_
     /* Find end of first line */
     const char *line_end = memchr(buffer, '\n', buffer_len);
     if (!line_end || line_end == buffer) {
-        LOG(LOG_ERROR, "Invalid HTTP request: no newline found");
+        LOG(LOG_INFO, "Invalid HTTP request: no newline found");
         return -1;
     }
 
     /* Extract first line */
     size_t first_line_len = line_end - buffer;
     if (first_line_len >= 512) {
-        LOG(LOG_ERROR, "HTTP request line too long: %zu bytes", first_line_len);
+        LOG(LOG_INFO, "HTTP request line too long: %zu bytes", first_line_len);
         return -1;
     }
 
@@ -109,40 +109,40 @@ int parse_http_request_safe(const char *buffer, size_t buffer_len, http_request_
     char *saveptr;
     char *token = strtok_r(first_line, " ", &saveptr);
     if (!token) {
-        LOG(LOG_ERROR, "Invalid HTTP request: no method");
+        LOG(LOG_INFO, "Invalid HTTP request: no method");
         return -1;
     }
 
     /* Copy method with bounds checking */
     if (strlen(token) >= sizeof(request->method)) {
-        LOG(LOG_ERROR, "HTTP method too long: %s", token);
+        LOG(LOG_INFO, "HTTP request refused: method too long (%d bytes)", (int)strlen(token));
         return -1;
     }
     strcpy(request->method, token);
 
     /* Validate method */
     if (!validate_http_method(request->method)) {
-        LOG(LOG_ERROR, "Invalid HTTP method: %s", request->method);
+        LOG(LOG_INFO, "HTTP request refused: unknown method");
         return -1;
     }
 
     /* Parse path */
     token = strtok_r(NULL, " ", &saveptr);
     if (!token) {
-        LOG(LOG_ERROR, "Invalid HTTP request: no path");
+        LOG(LOG_INFO, "Invalid HTTP request: no path");
         return -1;
     }
 
     /* Copy path with bounds checking */
     if (strlen(token) >= sizeof(request->path)) {
-        LOG(LOG_ERROR, "HTTP path too long: %.*s", (int)strcspn(token, "?"), token);   /* never log the query: it may hold the token */
+        LOG(LOG_INFO, "HTTP request refused: path too long (%d bytes)", (int)strlen(token));
         return -1;
     }
     strcpy(request->path, token);
 
     /* Validate path */
     if (!validate_http_path(request->path)) {
-        LOG(LOG_ERROR, "Invalid HTTP path: %.*s", (int)strcspn(request->path, "?"), request->path);
+        LOG(LOG_INFO, "HTTP request refused: invalid path");
         return -1;
     }
 
@@ -153,7 +153,7 @@ int parse_http_request_safe(const char *buffer, size_t buffer_len, http_request_
         strcpy(request->version, "HTTP/1.0");
     } else {
         if (strlen(token) >= sizeof(request->version)) {
-            LOG(LOG_ERROR, "HTTP version too long: %s", token);
+            LOG(LOG_INFO, "HTTP request refused: version too long");
             return -1;
         }
         strcpy(request->version, token);
@@ -161,7 +161,7 @@ int parse_http_request_safe(const char *buffer, size_t buffer_len, http_request_
         /* Validate version */
         if (strcmp(request->version, "HTTP/1.0") != 0 &&
             strcmp(request->version, "HTTP/1.1") != 0) {
-            LOG(LOG_ERROR, "Unsupported HTTP version: %s", request->version);
+            LOG(LOG_INFO, "HTTP request refused: unsupported version");
             return -1;
         }
     }
@@ -193,7 +193,7 @@ int parse_http_request_safe(const char *buffer, size_t buffer_len, http_request_
         if (content_length >= 0 && content_length <= 1048576) { /* Max 1MB */
             request->content_length = (int)content_length;
         } else {
-            LOG(LOG_ERROR, "Invalid Content-Length: %ld", content_length);
+            LOG(LOG_INFO, "Invalid Content-Length: %ld", content_length);
             return -1;
         }
     }

@@ -211,7 +211,10 @@ int allowlist_remove(const char *ip) {
   if(in) {
     struct stat st; mode_t mode = 0600;
     if(fstat(fileno(in), &st) == 0) mode = st.st_mode & 0777;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    /* a leftover or planted name (even a symlink) is removed, then the file
+     * must be created by us: never write through somebody else's link */
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     FILE *out = fd >= 0 ? fdopen(fd, "w") : NULL;
     if(!out) { if(fd >= 0) close(fd); rc = -2; }
     else {
@@ -1136,6 +1139,7 @@ static void post_disconnect(modem_config *cfg, unsigned gen) {
 
 void *ip_thread(void *arg) {
   modem_config* cfg = (modem_config *)arg;
+  dashboard_thread_line(cfg->idx);
 
   int action_pending = FALSE;
   fd_set readfs;
@@ -1355,6 +1359,7 @@ static void no_answer(modem_config *cfg, int *consecutive_no_answer) {
 
 void *bridge_task(void *arg) {
   modem_config *cfg = (modem_config *)arg;
+  dashboard_thread_line(cfg->idx);
   struct timeval timer;
   struct timeval *ptimer;
   int max_fd = 0;

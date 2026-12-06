@@ -5,7 +5,7 @@
 
 #define DASH_TRAFFIC_LINES 16
 #define DASH_HISTORY_LINES 12
-#define DASH_MAX_LINES     8     /* modem lines tracked individually */
+#define DASH_MAX_LINES     16    /* modem lines tracked individually */
 #define DASH_EVENTS        16    /* system events ring (web "Events" panel) */
 
 /* One modem line (one -d/-v) as the dashboards see it. */
@@ -127,6 +127,8 @@ void dashboard_line_closed(int idx);          /* records the history entry */
 void dashboard_line_dtr(int idx, int dtr);
 /* system event for the Events panel (printf-style, <= 79 chars kept) */
 void dashboard_note(const char *fmt, ...);
+void dashboard_note_deferred(const char *text);   /* never blocks on the dashboard lock: for the logger */
+void dashboard_thread_line(int idx);              /* this thread carries the traffic of line idx */
 void dashboard_stat_connection(const char *ip);
 void dashboard_stat_blocked(const char *ip);
 void dashboard_stat_gate(int passed, const char *ip);

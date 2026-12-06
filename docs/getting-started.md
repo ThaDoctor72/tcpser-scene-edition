@@ -84,9 +84,13 @@ GGLABS GLINK232, or a userport adapter with a MAX232 level shifter.
         RTS ─────────────── CTS
         CTS ─────────────── RTS
         DTR ─────────────── DCD      ← tcpser signals carrier here
-        DCD ─────────────── DTR
+        DSR ─────────────── DTR      ← tcpser reads the C64's DTR here
         GND ─────────────── GND
 ```
+
+tcpser reads the C64's DTR on the PC's **DSR** input. A standard null-modem
+cable joins DSR and DCD on each side, so it works as it is; if you solder
+your own cable, take the C64's DTR to DSR (not only to DCD).
 
 A 3-wire cable (TX, RX, GND) works for data but tcpser then cannot see the
 BBS drop DTR to hang up; add `init = &D0` (or `-i "&D0"`) in that case.

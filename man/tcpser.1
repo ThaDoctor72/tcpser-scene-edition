@@ -85,6 +85,9 @@ Require BACKSPACE twice before the modem rings (bots never send it).
 \fB\-k\fP, \fB\-\-password\fP \fIPASSWORD\fP
 Require a password before the modem rings. \fB\-k env:VAR\fP reads it from the environment so it never shows in \fBps\fP.
 .TP
+\fB\-\-no\-gate\fP
+No gate on this line. A further \fB\-d\fP/\fB\-v\fP line inherits the gate of the line before it; this switches it off again. In a config file, \fBbackspace\-gate = no\fP does the same.
+.TP
 \fB\-W\fP, \fB\-\-gate\-timeout\fP \fISECONDS\fP
 Gate timeout in seconds (default 20, max 300).
 .TP

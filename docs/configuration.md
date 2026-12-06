@@ -178,6 +178,7 @@ speed  = 38400
 |--------|------------|-------------|
 | `-x`, `--backspace-gate` | `backspace-gate` | Require BACKSPACE twice before the modem rings (bots never send it). |
 | `-k`, `--password PASSWORD` | `password` | Require a password before the modem rings. `-k env:VAR` reads it from the environment so it never shows in `ps`. |
+| `--no-gate` | `no-gate` | No gate on this line. A further `-d`/`-v` line inherits the gate of the line before it; this switches it off again. In a config file, `backspace-gate = no` does the same. |
 | `-W`, `--gate-timeout SECONDS` | `gate-timeout` | Gate timeout in seconds (default 20, max 300). |
 | `-F`, `--gate-fails COUNT` | `gate-fails` | Gate failures before the caller's IP is blocked permanently (default 3, range 1–100). |
 | `-P`, `--banner FILE\|DIR` | `banner` | Pre-connect PETSCII banner; a directory rotates banners randomly. |

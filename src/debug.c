@@ -64,8 +64,13 @@ void log_capture(int level, const char *fmt, ...) {
   vsnprintf(text, sizeof(text), fmt, ap);
   va_end(ap);
   /* strip a trailing newline, flatten control characters */
-  for(char *p = text; *p; p++) if((unsigned char)*p < 0x20) *p = ' ';
-  dashboard_note("%s: %s", level <= LOG_FATAL ? "FATAL" : level == LOG_ERROR ? "ERROR" : "WARN", text);
+  for(char *p = text; *p; p++) { unsigned char ch = (unsigned char)*p; if(ch < 0x20) *p = ' '; else if(ch >= 0x7F) *p = '?'; }   /* our messages are ASCII; anything else came from outside */
+  /* Deferred: LOG() is called from everywhere, including code that holds the
+   * blocklist lock or the dashboard lock itself. Taking the dashboard lock
+   * here deadlocked (lock-order inversion, and plain re-entry). */
+  char line[112];
+  snprintf(line, sizeof(line), "%s: %s", level <= LOG_FATAL ? "FATAL" : level == LOG_ERROR ? "ERROR" : "WARN", text);
+  dashboard_note_deferred(line);
 }
 
 /* Raw descriptor of the log stream, for code that must not touch stdio or the

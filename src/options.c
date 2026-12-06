@@ -57,6 +57,8 @@ const opt_desc OPTS[] = {
     "Require BACKSPACE twice before the modem rings (bots never send it).", NULL, 1 },
   { 'k', "password", OPT_ARG, "PASSWORD", G_GATE, "require a password (env:VAR reads $VAR)",
     "Require a password before the modem rings. `-k env:VAR` reads it from the environment so it never shows in `ps`.", NULL, 1 },
+  { LO_NO_GATE, "no-gate", OPT_FLAG, NULL, G_GATE, "no gate on this line (after a gated line)",
+    "No gate on this line. A further `-d`/`-v` line inherits the gate of the line before it; this switches it off again. In a config file, `backspace-gate = no` does the same.", NULL, 1 },
   { 'W', "gate-timeout", OPT_ARG, "SECONDS", G_GATE, "gate timeout [20, max 300]",
     "Gate timeout in seconds (default 20, max 300).", NULL, 1 },
   { 'F', "gate-fails", OPT_ARG, "COUNT", G_GATE, "fails before permanent block [3]",
@@ -345,7 +347,11 @@ static int emit(char **argv, int *argc, int cap, const kv_t *kv, const char *pat
     if(push(argv, argc, cap, key) || push(argv, argc, cap, kv->val)) return cfg_error(path, kv->lineno, "too many settings%s", "");
   } else {
     if(is_true(kv->val)) { if(push(argv, argc, cap, key)) return cfg_error(path, kv->lineno, "too many settings%s", ""); }
-    else if(!is_false(kv->val)) return cfg_error(path, kv->lineno, "flag expects yes/no, got '%s'", kv->val);
+    else if(is_false(kv->val)) {
+      /* "no" must be able to undo what a [line] inherits from the one before */
+      if(kv->o->id == 'x' && push(argv, argc, cap, "--no-gate")) return cfg_error(path, kv->lineno, "too many settings%s", "");
+    }
+    else return cfg_error(path, kv->lineno, "flag expects yes/no, got '%s'", kv->val);
   }
   return 0;
 }

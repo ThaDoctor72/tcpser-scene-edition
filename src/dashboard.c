@@ -977,6 +977,31 @@ static void line_msg(int line, char msg) {
   writePipe(cfg->mp[1][1], msg);
 }
 
+/* Event list. add_event() and drain_pending() need dash_mutex held. */
+#define PEND_MAX 8
+static pthread_mutex_t pend_mutex = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: nothing is called while it is held */
+static char g_pend[PEND_MAX][80];
+static time_t g_pend_when[PEND_MAX];
+static int g_pend_n;
+static __thread int t_line = -1;   /* line whose traffic this thread carries */
+
+static void add_event_at(const char *text, time_t when) {
+  dash_event_t *e = &g_dash.events[g_dash.events_head];
+  e->when = when;
+  snprintf(e->text, sizeof(e->text), "%s", text);
+  g_dash.events_head = (g_dash.events_head + 1) % DASH_EVENTS;
+  if(g_dash.events_count < DASH_EVENTS) g_dash.events_count++;
+}
+static void add_event(const char *text) { add_event_at(text, time(NULL)); }
+static void drain_pending(void) {
+  char q[PEND_MAX][80]; time_t w[PEND_MAX]; int n;
+  pthread_mutex_lock(&pend_mutex);
+  n = g_pend_n; g_pend_n = 0;
+  if(n) { memcpy(q, g_pend, sizeof(q)); memcpy(w, g_pend_when, sizeof(w)); }
+  pthread_mutex_unlock(&pend_mutex);
+  for(int i = 0; i < n; i++) add_event_at(q[i], w[i]);
+}
+
 /* Public API */
 
 static void dashboard_init_state(const char *tty, int speed, int port, int modem_count) {
@@ -1023,7 +1048,7 @@ void dashboard_counters(unsigned long *connections, unsigned long *blocked, unsi
   pthread_mutex_unlock(&dash_mutex);
 }
 
-void dashboard_lock(void) { pthread_mutex_lock(&dash_mutex); }
+void dashboard_lock(void) { pthread_mutex_lock(&dash_mutex); drain_pending(); }
 void dashboard_unlock(void) { pthread_mutex_unlock(&dash_mutex); }
 
 void dashboard_set_serial_fd(int fd) {
@@ -1044,8 +1069,9 @@ void dashboard_event(int type, unsigned char *data, int len) {
   /* Only show TCP<->SER in traffic log. Update stats for all. */
   if(type != 16 && type != 32) {
     pthread_mutex_lock(&dash_mutex);
-    if(type == 4) { g_dash.bytes_in += (unsigned long)len; g_dash.session_bytes_in += (unsigned long)len; }
-    if(type == 8) { g_dash.bytes_out += (unsigned long)len; g_dash.session_bytes_out += (unsigned long)len; }
+    /* Serial-side hops are NOT counted: the same bytes are counted once on
+     * the caller side below (types 16/32). Counting both made RX and TX each
+     * show the sum of the two directions, plus AT chatter with nobody online. */
     /* Update LED timestamps for internal hops too */
     time_t now = time(NULL);
     if(type == 4) g_dash.last_bbs_rx = now;
@@ -1059,11 +1085,12 @@ void dashboard_event(int type, unsigned char *data, int len) {
   time_t now = time(NULL);
   {
     /* attribute session bytes to the connected line (one line connected is the common case) */
-    for(int li = 0; li < DASH_MAX_LINES; li++) {
-      if(g_dash.lines[li].inited && g_dash.lines[li].connected) {
-        if(type == 16) g_dash.lines[li].bytes_in += (unsigned long)len; else g_dash.lines[li].bytes_out += (unsigned long)len;
-        break;
-      }
+    int li = t_line;   /* the calling thread's own line, when it has one */
+    if(li < 0 || li >= DASH_MAX_LINES || !g_dash.lines[li].connected) {
+      for(li = 0; li < DASH_MAX_LINES; li++) if(g_dash.lines[li].inited && g_dash.lines[li].connected) break;
+    }
+    if(li < DASH_MAX_LINES) {
+      if(type == 16) g_dash.lines[li].bytes_in += (unsigned long)len; else g_dash.lines[li].bytes_out += (unsigned long)len;
     }
   }
   series_bytes(type == 16, len);
@@ -1221,13 +1248,24 @@ void dashboard_note(const char *fmt, ...) {
   vsnprintf(text, sizeof(text), fmt, ap);
   va_end(ap);
   pthread_mutex_lock(&dash_mutex);
-  dash_event_t *e = &g_dash.events[g_dash.events_head];
-  e->when = time(NULL);
-  snprintf(e->text, sizeof(e->text), "%s", text);
-  g_dash.events_head = (g_dash.events_head + 1) % DASH_EVENTS;
-  if(g_dash.events_count < DASH_EVENTS) g_dash.events_count++;
+  drain_pending();
+  add_event(text);
   pthread_mutex_unlock(&dash_mutex);
 }
+
+/* For the logger: queue the text under a leaf lock and return. Whoever next
+ * holds the dashboard lock moves it into the event list. */
+void dashboard_note_deferred(const char *text) {
+  if(!g_dash.enabled || !text) return;
+  pthread_mutex_lock(&pend_mutex);
+  if(g_pend_n < PEND_MAX) {
+    g_pend_when[g_pend_n] = time(NULL);
+    snprintf(g_pend[g_pend_n++], sizeof(g_pend[0]), "%s", text);
+  }
+  pthread_mutex_unlock(&pend_mutex);
+}
+
+void dashboard_thread_line(int idx) { t_line = idx; }
 
 /* The lifetime counters count whether or not a dashboard is enabled: the
  * SIGUSR1 dump and -Y stats read them. Only the drawing is conditional. */
@@ -1273,15 +1311,23 @@ void dashboard_stat_gate(int passed, const char *ip) {
 
 void dashboard_render(void) {
   if(!g_dash.enabled || !g_term_raw) return;
-  pthread_mutex_lock(&dash_mutex); render(); pthread_mutex_unlock(&dash_mutex);
+  pthread_mutex_lock(&dash_mutex); drain_pending(); render(); pthread_mutex_unlock(&dash_mutex);
 }
 
 int dashboard_check_winch(void) {
-  if(g_winch) { g_winch = 0; tui_invalidate(); dashboard_render(); return 1; }
+  if(g_winch) {
+    g_winch = 0;
+    pthread_mutex_lock(&dash_mutex); tui_invalidate(); drain_pending(); render(); pthread_mutex_unlock(&dash_mutex);
+    return 1;
+  }
   return 0;
 }
 
 int dashboard_quit_requested(void) { return g_quit_requested; }
+
+static void note_locked(const char *fmt, const char *a) {
+  char text[80]; snprintf(text, sizeof(text), fmt, a); add_event(text);
+}
 
 static void ask_confirm(char key, const char *what) {
   g_confirm = key;
@@ -1296,8 +1342,22 @@ void dashboard_check_keyboard(void) {
   if(!g_dash.enabled || !g_term_raw) return;
   char ch;
   int changed = 0;
+  /* Everything below reads and writes state that the bridge threads render
+   * from, so it runs under the dashboard lock like they do. */
+  pthread_mutex_lock(&dash_mutex);
   while(read(STDIN_FILENO, &ch, 1) == 1) {
     changed = 1;
+    if(ch == 27) {
+      /* Arrow and function keys arrive as ESC [ ... or ESC O x. Swallow the
+       * whole sequence: its letters are not hotkeys (Up used to raise the
+       * ALLOW prompt, Down flipped the lists page, F1 cycled the palette). */
+      char e;
+      if(read(STDIN_FILENO, &e, 1) == 1) {
+        if(e == '[') { while(read(STDIN_FILENO, &e, 1) == 1 && !(e >= 0x40 && e <= 0x7E)) ; }
+        else if(e == 'O') { if(read(STDIN_FILENO, &e, 1) != 1) e = 0; }
+        continue;
+      }
+    }
     if(g_confirm) {
       if(time(NULL) - g_confirm_at > CONFIRM_TIMEOUT) g_confirm = 0;   /* stale prompt: fall through */
     }
@@ -1306,18 +1366,21 @@ void dashboard_check_keyboard(void) {
       g_confirm = 0;
       if(ch == 'y' || ch == 'Y') {
         switch(pending) {
-          case 'h': line_msg(g_confirm_line, MSG_HANGUP); set_msg("HANG UP REQUESTED ON LINE %d", g_confirm_line); break;
+          case 'h':
+            /* the prompt named a caller: do not hang up somebody else who got the line meanwhile */
+            if(!g_dash.lines[g_confirm_line].connected || strcmp(g_dash.lines[g_confirm_line].peer_ip, g_confirm_ip) != 0) { set_msg("LINE %d HAS A DIFFERENT CALLER NOW: NOT HUNG UP", g_confirm_line); break; }
+            line_msg(g_confirm_line, MSG_HANGUP); set_msg("HANG UP REQUESTED ON LINE %d", g_confirm_line); break;
           case 'r': line_msg(g_confirm_line, MSG_RESET); set_msg("LINE %d: MODEM RESET SENT (ATZ)", g_confirm_line); break;
           case 'u': { int n = blocklist_unblock_all_timed(); set_msg("CLEARED %d TIMED BLOCK(S)", n); break; }
           case 'a': { int rc = allowlist_add(g_confirm_ip);
-                      if(rc == 0) { set_msg("%s ALLOWED: SKIPS THE GATE FROM NOW ON", g_confirm_ip); dashboard_note("%s added to the allowlist", g_confirm_ip); }
+                      if(rc == 0) { set_msg("%s ALLOWED: SKIPS THE GATE FROM NOW ON", g_confirm_ip); note_locked("%s added to the allowlist", g_confirm_ip); }
                       else set_msg(rc == 1 ? "%s IS ALREADY ALLOWED" : rc == -3 ? "ALLOWLIST IS FULL" : "CANNOT WRITE THE ALLOWLIST FILE", g_confirm_ip);
                       break; }
           case 'x': { int rc = allowlist_remove(g_confirm_ip);
-                      if(rc == 0) { set_msg("%s REMOVED FROM THE ALLOWLIST", g_confirm_ip); dashboard_note("%s removed from the allowlist", g_confirm_ip); }
+                      if(rc == 0) { set_msg("%s REMOVED FROM THE ALLOWLIST", g_confirm_ip); note_locked("%s removed from the allowlist", g_confirm_ip); }
                       else set_msg(rc == 1 ? "%s WAS NOT LISTED" : "CANNOT WRITE THE ALLOWLIST FILE", g_confirm_ip);
                       break; }
-          case 'q': g_quit_requested = 1; return;
+          case 'q': g_quit_requested = 1; pthread_mutex_unlock(&dash_mutex); return;
         }
       } else set_msg("CANCELLED");
       continue;
@@ -1328,6 +1391,7 @@ void dashboard_check_keyboard(void) {
         char q[80];
         if(t >= 0 && g_dash.lines[t].connected) {
           snprintf(q, sizeof(q), "HANG UP LINE %d (%s)", t, g_dash.lines[t].peer_ip);
+          snprintf(g_confirm_ip, sizeof(g_confirm_ip), "%.19s", g_dash.lines[t].peer_ip);
           g_confirm_line = t; ask_confirm('h', q);
         } else if(t >= 0 && g_sel_line >= 0) set_msg("NO CALLER ON LINE %d", t);
         else set_msg("NO CALLER ONLINE");
@@ -1376,7 +1440,8 @@ void dashboard_check_keyboard(void) {
       default: break;
     }
   }
-  if(changed) dashboard_render();
+  if(changed) { drain_pending(); render(); }
+  pthread_mutex_unlock(&dash_mutex);
 }
 
 void dashboard_set_stats_path(const char *path) {

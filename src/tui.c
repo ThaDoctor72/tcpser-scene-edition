@@ -161,12 +161,20 @@ void tui_putn(int row, int col, int color, const char *s, int maxcols) {
   if(row < 0 || row >= g_h || !s) return;
   int c = col, n = 0;
   while(*s && n < maxcols) {
-    int l = utf8_len((unsigned char)*s);
+    const unsigned char *u = (const unsigned char *)s;
+    int l = utf8_len(u[0]);
+    int ok = 1;
+    /* A lead byte promises l-1 continuation bytes. Check that they are there
+     * before copying: a string cut in the middle of a character must not make
+     * us read past its terminator. */
+    for(int k = 1; k < l; k++) if((u[k] & 0xC0) != 0x80) { ok = 0; l = k; break; }
+    if(l == 1 && u[0] >= 0x80) ok = 0;                       /* stray continuation / invalid lead */
+    if(u[0] < 0x20 || u[0] == 0x7F) ok = 0;                  /* C0 controls and DEL */
+    if(l == 2 && u[0] == 0xC2 && u[1] < 0xA0) ok = 0;        /* C1 controls (CSI, OSC, ...) as UTF-8 */
     if(c >= 0 && c < g_w) {
       cell_t *cell = &g_back[row][c];
-      if(l > 4) l = 1;
-      memcpy(cell->ch, s, (size_t)l); cell->ch[l] = 0;
-      if(!g_utf8 && l > 1) { cell->ch[0] = '?'; cell->ch[1] = 0; }   /* never emit UTF-8 on a non-UTF-8 terminal */
+      if(ok) { memcpy(cell->ch, s, (size_t)l); cell->ch[l] = 0; }
+      if(!ok || (!g_utf8 && l > 1)) { cell->ch[0] = '?'; cell->ch[1] = 0; }   /* never emit UTF-8 on a non-UTF-8 terminal */
       cell->color = (unsigned char)color;
     }
     s += l; c++; n++;

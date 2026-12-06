@@ -337,6 +337,10 @@ int init(int argc,
       case 'x':
         cfg[i].gate_mode = 1; // esc
         break;
+      case LO_NO_GATE:
+        cfg[i].gate_mode = 0;
+        cfg[i].gate_password[0] = 0;
+        break;
       case 'k':
         cfg[i].gate_mode = 2; // password
         /* "-k env:VARNAME" reads the password from environment variable VARNAME
@@ -547,8 +551,9 @@ int init(int argc,
               cfg[i].baud_menu_poke[j] = cfg[i - 1].baud_menu_poke[j];
             }
           } else {
-            LOG(LOG_WARN, "Maximum modems defined - ignoring extra");
-            break;
+            /* Used to warn (invisibly at the default log level) and then stop
+             * parsing, silently dropping every later option: gate, ports, web. */
+            usage_error(argv[0], "too many lines: at most %d -d/-v lines are supported", max_modem);
           }
         }
         safe_strncpy(cfg[i].dce_data.tty, optarg, sizeof(cfg[i].dce_data.tty));

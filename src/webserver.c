@@ -94,14 +94,17 @@ static void jb_raw(jbuf_t *b, const char *s) {
   memcpy(b->s + b->len, s, n + 1); b->len += n;
 }
 static void jb_printf(jbuf_t *b, const char *fmt, ...) {
-  char tmp[512];
+  /* measure, reserve, then format straight into the buffer: no fixed
+   * scratch size, so a long format is never cut short */
   va_list ap; va_start(ap, fmt);
-  int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  int n = vsnprintf(NULL, 0, fmt, ap);
   va_end(ap);
   if(n < 0) return;
-  if((size_t)n >= sizeof(tmp)) n = (int)sizeof(tmp) - 1;
   if(!jb_reserve(b, (size_t)n)) return;
-  memcpy(b->s + b->len, tmp, (size_t)n); b->len += (size_t)n; b->s[b->len] = 0;
+  va_start(ap, fmt);
+  vsnprintf(b->s + b->len, (size_t)n + 1, fmt, ap);
+  va_end(ap);
+  b->len += (size_t)n;
 }
 /* JSON string literal with escaping; NULL -> null */
 static void jb_qstr(jbuf_t *b, const char *s) {
@@ -297,6 +300,7 @@ static const char *status_text(int code) {
 }
 
 /* extra may be NULL or a string of complete "Header: value\r\n" lines */
+static __thread int g_head_only;   /* this handler is answering a HEAD: headers only */
 static void send_response(int fd, int code, const char *ctype, const char *extra, const char *body, size_t blen) {
   char hdr[1024];
   int n = snprintf(hdr, sizeof(hdr),
@@ -311,7 +315,7 @@ static void send_response(int fd, int code, const char *ctype, const char *extra
     "%s\r\n",
     code, status_text(code), ctype ? ctype : "text/plain; charset=utf-8", blen, extra ? extra : "");
   if(n < 0 || n >= (int)sizeof(hdr)) return;
-  if(write_all_fd(fd, hdr, (size_t)n) == 0 && body && blen) write_all_fd(fd, body, blen);
+  if(write_all_fd(fd, hdr, (size_t)n) == 0 && body && blen && !g_head_only) write_all_fd(fd, body, blen);
 }
 static void send_text(int fd, int code, const char *msg) { send_response(fd, code, "text/plain; charset=utf-8", NULL, msg, strlen(msg)); }
 static void send_json(int fd, int code, jbuf_t *b) {
@@ -402,6 +406,19 @@ static int request_authorized(const char *req, const char *query) {
   return 0;
 }
 
+/* Second CSRF line of defence for the POST actions: a browser says where a
+ * request comes from. Refuse when it says "another site". Non-browser clients
+ * (curl, scripts) send neither header and pass. */
+static int same_origin_post(const char *req) {
+  char v[300], host[256];
+  if(header_get(req, "Sec-Fetch-Site", v, sizeof(v)) && strcasecmp(v, "same-origin") != 0 && strcasecmp(v, "none") != 0) return 0;
+  if(header_get(req, "Origin", v, sizeof(v))) {
+    const char *h = strstr(v, "://");
+    if(!h || !header_get(req, "Host", host, sizeof(host)) || strcasecmp(h + 3, host) != 0) return 0;
+  }
+  return 1;
+}
+
 static const web_asset_t *find_asset(const char *path) {
   if(strcmp(path, "/") == 0) path = "/index.html";
   for(int i = 0; i < web_assets_count; i++)
@@ -421,9 +438,25 @@ static void sse_slot_release(void) { pthread_mutex_lock(&g_web_handlers_mutex); 
 static void handle_request(int fd) {
   char buffer[8192];
   http_request_t request;
-  ssize_t n = read(fd, buffer, sizeof(buffer) - 1);
+  /* Read until the blank line that ends the headers (a request may arrive in
+   * several segments), then cut the buffer there: nothing below looks at a
+   * body, and header_get() must never see one. A body line reading
+   * "X-Requested-With: tcpser" would otherwise satisfy the CSRF guard from a
+   * plain cross-site form post. */
+  ssize_t n = 0;
+  char *hend = NULL;
+  while((size_t)n < sizeof(buffer) - 1) {
+    ssize_t r = read(fd, buffer + n, sizeof(buffer) - 1 - (size_t)n);
+    if(r < 0 && errno == EINTR) continue;
+    if(r <= 0) break;
+    n += r; buffer[n] = 0;
+    if((hend = strstr(buffer, "\r\n\r\n")) != NULL) { hend += 4; break; }
+    if((hend = strstr(buffer, "\n\n")) != NULL) { hend += 2; break; }
+    if(memchr(buffer, 0, (size_t)n)) break;   /* binary junk: let the parser refuse it */
+  }
   if(n <= 0) { close(fd); return; }
   buffer[n] = 0;
+  if(hend) { *hend = 0; n = hend - buffer; }
 
   if(parse_http_request_safe(buffer, (size_t)n, &request) != 0) { send_text(fd, 400, "Bad Request"); close(fd); return; }
   if(!request.headers_complete) { send_text(fd, 400, "Incomplete Request"); close(fd); return; }
@@ -441,6 +474,7 @@ static void handle_request(int fd) {
   int authed = request_authorized(buffer, query);
   int is_get = strcmp(request.method, "GET") == 0 || strcmp(request.method, "HEAD") == 0;
   int is_post = strcmp(request.method, "POST") == 0;
+  g_head_only = strcmp(request.method, "HEAD") == 0;
   LOG(LOG_DEBUG, "Web request: %s %s (%s)", request.method, path, authed ? "auth" : "anon");
 
   /* ---- sign-in: /?token=SECRET -> cookie + redirect to a clean URL ---- */
@@ -465,12 +499,12 @@ static void handle_request(int fd) {
       send_response(fd, 304, a->ctype, extra, "", 0); close(fd); return;
     }
     snprintf(extra, sizeof(extra), "ETag: %s\r\nCache-Control: %s\r\n", etag, strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0 ? "no-cache" : "max-age=3600");
-    send_response(fd, 200, a->ctype, extra, strcmp(request.method, "HEAD") == 0 ? "" : (const char *)a->data, strcmp(request.method, "HEAD") == 0 ? 0 : (size_t)a->len);
+    send_response(fd, 200, a->ctype, extra, (const char *)a->data, (size_t)a->len);
     close(fd); return;
   }
 
   /* ---- everything below needs auth ---- */
-  if(!authed) { send_response(fd, 401, "text/plain; charset=utf-8", "Cache-Control: no-store\r\n", "Unauthorized: open /?token=YOUR_TOKEN once to sign in", 54); close(fd); return; }
+  if(!authed) { send_response(fd, 401, "text/plain; charset=utf-8", "Cache-Control: no-store\r\n", "Unauthorized: open /?token=YOUR_TOKEN once to sign in", 53); close(fd); return; }
 
   if(is_get && strcmp(path, "/api/status") == 0) {
     jbuf_t b; jb_init(&b); build_status_json(&b); send_json(fd, 200, &b); jb_free(&b); close(fd); return;
@@ -499,6 +533,7 @@ static void handle_request(int fd) {
   if(is_post) {
     char xrw[32];
     if(!header_get(buffer, "X-Requested-With", xrw, sizeof(xrw)) || strcmp(xrw, "tcpser") != 0) { send_text(fd, 403, "Forbidden"); close(fd); return; }
+    if(!same_origin_post(buffer)) { send_text(fd, 403, "Forbidden: cross-site request"); close(fd); return; }
     int line;
     if(sscanf(path, "/api/line/%d/hangup", &line) == 1 && strstr(path, "/hangup")) {
       extern dashboard_state_t g_dash;
