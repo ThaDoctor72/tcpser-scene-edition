@@ -27,12 +27,18 @@ RESULTS = []
 LAST_TMP = ""
 
 
+_given = set()
 def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    # The kernel may hand back a port it has just given us (the socket is
+    # closed before tcpser binds), so two calls in one test could collide.
+    while True:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        if p not in _given:
+            _given.add(p)
+            return p
 
 
 def rd(sock, timeout=1.5, until=None):
