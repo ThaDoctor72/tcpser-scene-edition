@@ -432,3 +432,10 @@
   DOCS:     cable diagram: the C64's DTR goes to the PC's DSR input
   TEST:     CSRF, split request, full /metrics, HEAD, config inheritance,
             line limit, and a terminal dashboard run on a pty (18 in total)
+  C64:      link analyzer v0.3 (c64/): receive is interrupt driven (NMI or
+            IRQ, polling as fallback), which stops the byte loss and false
+            OVR at 19200 / 38400; baud sweep (S) finds the rate at which
+            tcpser answers AT; MONITOR page redesigned around seven line
+            lamps and an ONLINE / STANDBY bar; a received quote no longer
+            breaks the display; T and A refuse to "send" with DTR off; the
+            framing counter counts bytes, not polls; cable page shows DSR

@@ -1,10 +1,10 @@
 ; ===========================================================================
-;  TCPSER LINK ANALYZER  (C64 side)  v0.2
+;  TCPSER LINK ANALYZER  (C64 side)  v0.3
 ;  Interactive RS232 adapter / cable diagnostic that pairs with tcpser.
 ;
 ;  - Probes for a 6551 ACIA (SwiftLink / Turbo232 / GLINK232) at $DE00, then
-;    $DF00 (the alternate jumper setting). The probe saves and restores the
-;    control register, so it leaves the chip exactly as it found it.
+;    $DF00 (the alternate jumper setting). The probe itself restores the
+;    control register; the program then resets the chip to 8N1.
 ;  - LIVE readout of the 6551 STATUS and COMMAND registers, decoded to the
 ;    state of the RS232 CABLE lines. Two things the old version got wrong:
 ;    (1) the 6551 status bits are active-LOW (a 0 bit means the line is
@@ -22,7 +22,11 @@
 ;  - Four pages (F1/F3/F5/F7 or 1-4): MONITOR, LOG, WIRING, HELP.
 ;  - Keys: D toggle DTR, R toggle RTS, B cycle baud, I init ACIA (8N1,
 ;    DTR+RTS on), T send 16 x 'U' (auto-baud pattern), A send "AT"+CR,
-;    C clear log/counters, Q quit back to BASIC.
+;    C clear log/counters, S baud sweep (finds the rate at which tcpser
+;    answers AT with OK), Q quit back to BASIC.
+;  - Receive is interrupt driven (NMI or IRQ, whichever the cartridge jumper
+;    selects) with polling as a fallback, so 19200 and 38400 do not drop
+;    bytes.
 ;
 ;  Assemble WITHOUT -t c64 (keep raw ASCII in string literals):
 ;     ca65 tcpser-link.s -o tcpser-link.o
@@ -83,7 +87,11 @@ R_STAT  = 1
 R_CMD   = 2
 R_CTRL  = 3
 
-CMD_INIT  = $0B        ; DTR on, rx IRQ disabled, RTS on (no tx IRQ), no parity
+CMD_INIT  = $09        ; DTR on, rx IRQ ENABLED, RTS on (no tx IRQ), no parity
+CMD_QUIET = $0B        ; the same with the receiver interrupt off (used on quit)
+NMIVEC    = $0318      ; KERNAL RAM vectors
+IRQVEC    = $0314
+IRQ_EXIT  = $EA81      ; KERNAL: pull Y, X, A and RTI
 CTRL_BASE = $10        ; baud generator, 8 data bits, 1 stop bit (+ baud nibble)
 NBAUD     = 7
 DEF_BAUD  = 2          ; index into baud tables: 2400
@@ -105,17 +113,19 @@ ROW_MSG     = 21
 ROW_HINT    = 22
 ROW_FOOT    = 24
 ; monitor page
-SEC_REGS    = 8
-ROW_REGS    = 9
-ROW_LINES   = 10
-ROW_FLAGS   = 11
-SEC_LINK    = 12
-ROW_HEX     = 13
-ROW_TEXT    = 14
-ROW_COUNT   = 15
-SEC_KEYS    = 16
-ROW_KEYS1   = 17
-ROW_KEYS2   = 18
+SEC_LAMPS   = 8
+ROW_LAMP    = 9         ; seven lamps (solid blocks)
+ROW_LLBL    = 10        ; their names
+ROW_VERDICT = 11        ; ONLINE / STANDBY in one line
+SEC_REGS    = 12
+ROW_REGS    = 13
+SEC_LINK    = 14
+ROW_HEX     = 15
+ROW_TEXT    = 16
+ROW_COUNT   = 17
+ROW_KEYS1   = 18
+ROW_KEYS2   = 19
+NLAMPS      = 7
 ; log page
 SEC_DUMP    = 8
 ROW_DUMP    = 9         ; 6 rows: 9..14
@@ -136,6 +146,7 @@ YELLOW  = $9E
 LGREEN  = $99
 RED     = $1C
 GREY    = $98          ; grey 2 (medium) - "off" states, inactive tabs
+DGREY   = $97          ; grey 1 (dark)   - a lamp that is off
 LGREY   = $9B          ; grey 3 (light)  - hints
 LBLUE   = $9A
 CLS     = $93
@@ -155,6 +166,38 @@ G_LT    = $AB          ; left tee  |-      (C=-E)
 G_RT    = $B3          ; right tee -|      (C=-W)
 G_SHADE = $A6          ; checkerboard shading (C=-+)
 
+; Take one STATUS value (in A): latch the error bits and, if a byte is
+; waiting, move it into the 256-byte ring. The framing counter counts BYTES
+; that arrived with a framing error (it used to count polls while the flag
+; stayed set). Instantiated twice, with separate scratch, because the
+; interrupt handler can run in the middle of the polled copy.
+.macro RXTAKE st
+        .local noerr, nofrm, done
+        sta st
+        and #$07
+        beq noerr
+        ora err_latched
+        sta err_latched
+noerr:  lda st
+        and #$08               ; RDRF
+        beq done
+        lda st
+        and #$02               ; this byte had a framing error
+        beq nofrm
+        inc frm_count
+        bne nofrm
+        inc frm_count+1
+nofrm:  ldy #R_DATA
+        lda (acia),y
+        ldx rxhead
+        sta rxbuf,x
+        inc rxhead             ; 8-bit index wraps the 256-byte ring for free
+        inc rx_count
+        bne done
+        inc rx_count+1
+done:
+.endmacro
+
 .segment "HEADER"
         .word $0801
 .segment "CODE"
@@ -171,7 +214,12 @@ start:
         lda #CLS
         jsr CHROUT
         ; stay in character set 1 (uppercase + graphics): the raw ASCII in
-        ; our strings prints as uppercase there, and the box glyphs exist
+        ; our strings prints as uppercase there, and the box glyphs exist.
+        ; Select it and lock SHIFT + C= so the screen cannot be flipped.
+        lda #$8e
+        jsr CHROUT
+        lda #$08
+        jsr CHROUT
 
         lda #DEF_BAUD
         sta baud_idx
@@ -179,6 +227,7 @@ start:
         sta page
         jsr reset_counters
         jsr detect_acia        ; sets have_acia, acia ptr
+        jsr hook_vectors       ; receive by interrupt (NMI or IRQ jumper)
         jsr init_acia          ; 8N1 at the default baud, DTR+RTS on
         jsr draw_frame         ; static chrome
         jsr draw_page          ; current page's static part
@@ -190,7 +239,7 @@ start:
         sta last_tick
 
 mainloop:
-        jsr poll_rx            ; every iteration: never miss a byte
+        jsr poll_rx            ; fallback for carts whose interrupt line is not wired
         jsr handle_key
         ; refresh the display ~10x per second (6 jiffies)
         lda JIFFY
@@ -277,60 +326,187 @@ apply_baud:
 ; ===================== receive polling ====================================
 ; Read STATUS; latch error bits; if RDRF, pull the byte into the 256-byte
 ; ring. Clobbers A, X, Y (putc saves them around the call).
+; Who takes the byte depends on how the cartridge is jumpered (isr_mode):
+;   0  no interrupt seen yet / line not wired: polled here.
+;   1  NMI: the handler takes every byte. This routine only refreshes
+;      last_status. (Reading STATUS clears the 6551's interrupt flag, but an
+;      NMI edge is already latched by then and the handler goes by RDRF.)
+;   2  IRQ: reading STATUS here would swallow a pending IRQ, so the read and
+;      the take are done together with IRQs masked.
 poll_rx:
         lda have_acia
-        beq @done
+        beq pr_done
+        lda isr_mode
+        cmp #1
+        beq pr_nmi
+        sei
         ldy #R_STAT
         lda (acia),y
-        sta last_status
-        and #$07
-        beq @noerr
-        ora err_latched
-        sta err_latched
-        lda last_status
-        and #$02               ; framing error -> counter
-        beq @noerr
-        inc frm_count
-        bne @noerr
-        inc frm_count+1
-@noerr: lda last_status
-        and #$08               ; RDRF
-        beq @done
-        ldy #R_DATA
+        RXTAKE last_status     ; (the handler leaves a byte we have seen to us)
+        cli
+pr_done:  rts
+pr_nmi: ldy #R_STAT
         lda (acia),y
-        ldx rxhead
-        sta rxbuf,x
-        inc rxhead             ; 8-bit index wraps the 256-byte ring for free
-        inc rx_count
+        sta last_status
+        rts
+
+; ===================== receive by interrupt ===============================
+; Polling alone cannot keep up above 9600: the 6551 holds ONE byte, and one
+; CHROUT plus the KERNAL's 60 Hz keyboard scan is longer than a byte time at
+; 19200 (0.5 ms) and 38400 (0.26 ms), so bytes were lost and the tool then
+; showed OVR as if the link were bad. The receiver interrupt is therefore
+; enabled and served here. SwiftLink-class carts have a jumper for NMI
+; (the usual setting) or IRQ, so both vectors are hooked.
+;
+; isr_acia: X = 1 (NMI) or 2 (IRQ). C=1 if the 6551 raised this interrupt:
+; STATUS bit 7, or a byte waiting whose flag the main loop's STATUS read has
+; just cleared. Reading STATUS acknowledges it. Uses A, X, Y (saved by the
+; callers).
+isr_acia:
+        lda have_acia
+        beq isr_no
+        ldy #R_STAT
+        lda (acia),y
+        bmi isr_take
+        pha
+        and #$08
+        beq isr_nop
+        ; A byte is waiting but its interrupt flag is gone: the main loop
+        ; read STATUS a moment ago. In NMI mode the main loop never takes
+        ; data, so it is ours. Before that (mode 0) the main loop is about to
+        ; take this very byte: leave it, and only note that NMI works.
+        lda isr_mode
+        cmp #1
+        beq isr_mine
+        pla
+        sec
+        rts
+isr_mine:
+        pla
+isr_take:
+        stx isr_mode
+        RXTAKE isr_status
+        sec
+        rts
+isr_nop:pla
+isr_no: clc
+        rts
+
+; NMI: the KERNAL stub ($FE43: SEI, JMP ($0318)) saves nothing.
+nmi_hook:
+        pha
+        txa
+        pha
+        tya
+        pha
+        ldx #1
+        jsr isr_acia
+        pla
+        tay
+        pla
+        tax
+        pla
+        bcc @chain
+        rti
+@chain: jmp (old_nmi)          ; RESTORE key, CIA 2: the KERNAL's business
+
+; IRQ: the KERNAL has already saved A, X, Y.
+irq_hook:
+        lda isr_mode           ; NMI cartridge: keep out. Two handlers reading
+        cmp #1                 ; the chip around the same byte took it twice.
+        beq @chain
+        ldx #2
+        jsr isr_acia
+        bcc @chain
+        jmp IRQ_EXIT           ; ours. A pending CIA IRQ fires again at once.
+@chain: jmp (old_irq)
+
+hook_vectors:
+        lda have_acia
+        beq @done
+        lda hooked
         bne @done
-        inc rx_count+1
+        sei
+        lda IRQVEC
+        sta old_irq
+        lda IRQVEC+1
+        sta old_irq+1
+        lda NMIVEC
+        sta old_nmi
+        lda NMIVEC+1
+        sta old_nmi+1
+        lda #<irq_hook
+        sta IRQVEC
+        lda #>irq_hook
+        sta IRQVEC+1
+        lda #<nmi_hook
+        sta NMIVEC
+        lda #>nmi_hook
+        sta NMIVEC+1
+        lda #1
+        sta hooked
+        cli
+@done:  rts
+
+; Silence the chip's interrupt first, then give the vectors back.
+unhook_vectors:
+        lda hooked
+        beq @done
+        ldy #R_CMD
+        lda (acia),y
+        ora #$02               ; receiver interrupt off
+        sta (acia),y
+        ldy #R_STAT
+        lda (acia),y           ; acknowledge anything pending
+        sei
+        lda old_irq
+        sta IRQVEC
+        lda old_irq+1
+        sta IRQVEC+1
+        lda old_nmi
+        sta NMIVEC
+        lda old_nmi+1
+        sta NMIVEC+1
+        lda #0
+        sta hooked
+        cli
 @done:  rts
 
 ; ===================== transmit ===========================================
 ; Send byte in A. Waits for TDRE with a timeout so a wedged chip cannot hang
 ; the program. Sets tx_timeout=1 if the byte could not be sent.
 send_byte:
-        sta tmp
-        ldx #0
-@wait:  ldy #R_STAT
-        lda (acia),y
+        sta sb_byte
+        lda #0
+        sta sb_try
+@wait:  jsr poll_rx            ; fresh STATUS, and nothing received is lost
+        lda last_status
         and #$10               ; TDRE
         bne @go
         ldy #0
 @d:     dey
         bne @d
-        dex
+        dec sb_try
         bne @wait
         lda #1
         sta tx_timeout
         rts
-@go:    lda tmp
+@go:    lda sb_byte
         ldy #R_DATA
         sta (acia),y
         inc tx_count
         bne @ok
         inc tx_count+1
 @ok:    rts
+
+; Z=0 (A<>0) when DTR is on. With DTR off a 6551 keeps its transmitter
+; disabled yet still reports "transmit register empty", so a send would
+; look fine and put nothing on the wire.
+dtr_is_on:
+        ldy #R_CMD
+        lda (acia),y
+        and #$01
+        rts
 
 ; ===================== static chrome ======================================
 draw_frame:
@@ -569,6 +745,10 @@ page_draw: .word page_mon_draw-1, page_log_draw-1, page_wire_draw-1, page_help_d
 
 ; ---- MONITOR page: static labels ------------------------------------------
 page_mon_draw:
+        ldx #SEC_LAMPS
+        lda #<t_lamps
+        ldy #>t_lamps
+        jsr row_section
         ldx #SEC_REGS
         lda #<t_regs
         ldy #>t_regs
@@ -577,21 +757,27 @@ page_mon_draw:
         lda #<t_link
         ldy #>t_link
         jsr row_section
-        ldx #SEC_KEYS
-        lda #<t_keys
-        ldy #>t_keys
-        jsr row_section
+
+        ; forget what the lamps showed: the page was just wiped
+        lda #$ff
+        sta verdict_prev
+        ldx #NLAMPS-1
+@inv:   sta lamp_prev,x
+        dex
+        bpl @inv
 
         lda have_acia
         bne @labels
-        ldx #ROW_LINES
-        ldy #2
-        jsr gotoxy
-        lda #RED
-        jsr putc
-        lda #<t_nolive
-        ldy #>t_nolive
-        jsr prstr
+        ; no adapter: every lamp dark, and say so
+        ldx #NLAMPS-1
+@dark:  stx tmp2
+        lda #DGREY
+        jsr set_lamp
+        ldx tmp2
+        dex
+        bpl @dark
+        lda #2
+        jsr set_verdict
         jmp @link
 
 @labels:
@@ -858,115 +1044,56 @@ refresh_mon:
         sta last_cmd
         jsr prhex
 
-        ; DCD / DSR / DTR / RTS
-        ldx #ROW_LINES
-        ldy #2
-        jsr gotoxy
-        lda #WHITE
-        jsr putc
-        lda #<l_dcd
-        ldy #>l_dcd
-        jsr prstr
+        ; ---- lamps: DCD DSR DTR RTS RX TX ERR ----
         lda last_status
         and #$40               ; cable DCD = 6551 "DSR" pin on SwiftLink; 0 = carrier
-        bne @nodcd
-        lda #<s_carrier
-        ldy #>s_carrier
-        jsr pr_on
-        jmp @dsr
-@nodcd: lda #<s_nocar
-        ldy #>s_nocar
-        jsr pr_off
-@dsr:   lda #<l_dsr
-        ldy #>l_dsr
-        jsr prstr
+        jsr col_low
+        ldx #0
+        jsr set_lamp
         lda last_status
         and #$20               ; cable DSR = 6551 "DCD" pin on SwiftLink; 0 = ready
-        bne @nodsr
-        lda #<s_ready
-        ldy #>s_ready
-        jsr pr_on
-        jmp @dtr
-@nodsr: lda #<s_off5
-        ldy #>s_off5
-        jsr pr_off
-@dtr:   lda #<l_dtr
-        ldy #>l_dtr
-        jsr prstr
+        jsr col_low
+        ldx #1
+        jsr set_lamp
         lda last_cmd
         and #$01
-        beq @nodtr
-        lda #<s_on3
-        ldy #>s_on3
-        jsr pr_on
-        jmp @rts
-@nodtr: lda #<s_off3
-        ldy #>s_off3
-        jsr pr_off
-@rts:   lda #<l_rts
-        ldy #>l_rts
-        jsr prstr
+        jsr col_high
+        ldx #2
+        jsr set_lamp
         lda last_cmd
         and #$0c               ; 00 = RTS off, anything else = RTS asserted
-        beq @norts
-        lda #<s_on3
-        ldy #>s_on3
-        jsr pr_on
-        jmp @flags
-@norts: lda #<s_off3
-        ldy #>s_off3
-        jsr pr_off
+        jsr col_high
+        ldx #3
+        jsr set_lamp
+        lda rx_count           ; RX / TX flash when bytes moved since the last refresh
+        cmp prev_rx
+        sta prev_rx
+        jsr col_act
+        ldx #4
+        jsr set_lamp
+        lda tx_count
+        cmp prev_tx
+        sta prev_tx
+        jsr col_act
+        ldx #5
+        jsr set_lamp
+        lda err_latched
+        and #$07
+        beq @noerr
+        lda #RED
+        bne @errl
+@noerr: lda #DGREY
+@errl:  ldx #6
+        jsr set_lamp
 
-@flags: ; RX / TX / latched errors
-        ldx #ROW_FLAGS
-        ldy #2
-        jsr gotoxy
-        lda #WHITE
-        jsr putc
-        lda #<l_rx
-        ldy #>l_rx
-        jsr prstr
+        ; ---- one-line verdict ----
         lda last_status
-        and #$08
-        beq @rxidle
-        lda #<s_data
-        ldy #>s_data
-        jsr pr_on
-        jmp @tx
-@rxidle:lda #<s_idle
-        ldy #>s_idle
-        jsr pr_off
-@tx:    lda #<l_tx
-        ldy #>l_tx
-        jsr prstr
-        lda last_status
-        and #$10
-        beq @txbusy
-        lda #<s_ready
-        ldy #>s_ready
-        jsr pr_on
-        jmp @err
-@txbusy:lda #<s_busy
-        ldy #>s_busy
-        jsr pr_off
-@err:   lda #<l_err
-        ldy #>l_err
-        jsr prstr
-        lda err_latched
-        and #$01
-        ldx #<s_par
-        ldy #>s_par
-        jsr pr_flag
-        lda err_latched
-        and #$02
-        ldx #<s_frm
-        ldy #>s_frm
-        jsr pr_flag
-        lda err_latched
-        and #$04
-        ldx #<s_ovr
-        ldy #>s_ovr
-        jsr pr_flag
+        and #$40
+        beq @online
+        lda #0
+        beq @verd
+@online:lda #1
+@verd:  jsr set_verdict
 
         ; last 8 received bytes as hex (oldest first), col 11
         ldx #ROW_HEX
@@ -1032,7 +1159,97 @@ refresh_mon:
         jsr putc
 @frp:   lda frm_count
         ldx frm_count+1
-        jmp prdec16
+        jsr prdec16
+        lda err_latched
+        and #$01
+        ldx #<s_par
+        ldy #>s_par
+        jsr pr_flag
+        lda err_latched
+        and #$04
+        ldx #<s_ovr
+        ldy #>s_ovr
+        jmp pr_flag
+
+; ---- lamp helpers -----------------------------------------------------------
+; colour for an active-low bit (flags from the AND): 0 = lit
+col_low:
+        beq col_lit
+col_dark:
+        lda #DGREY
+        rts
+col_lit:lda #LGREEN
+        rts
+; colour for an active-high bit: non-zero = lit
+col_high:
+        bne col_lit
+        beq col_dark
+; colour for an activity lamp (flags from the CMP): changed = flash yellow
+col_act:
+        beq col_dark
+        lda #YELLOW
+        rts
+
+; set_lamp: X = lamp number, A = colour code. Draws a solid block on ROW_LAMP
+; and the name below it (white when lit, grey when dark). Only redraws when
+; the colour changed, so an idle screen costs nothing.
+set_lamp:
+        cmp lamp_prev,x
+        beq @same
+        sta lamp_prev,x
+        sta lamp_c
+        stx lamp_i
+        ldy lamp_xpos,x
+        ldx #ROW_LAMP
+        jsr gotoxy
+        lda lamp_c
+        jsr putc
+        lda #RVON
+        jsr putc
+        lda #' '
+        jsr putc
+        jsr putc
+        jsr putc
+        lda #RVOFF
+        jsr putc
+        ldx lamp_i
+        ldy lamp_xpos,x
+        ldx #ROW_LLBL
+        jsr gotoxy
+        lda lamp_c
+        cmp #DGREY
+        beq @dim
+        lda #WHITE
+        bne @name
+@dim:   lda #GREY
+@name:  jsr putc
+        lda lamp_i
+        asl a
+        asl a
+        tax
+        lda lamp_lbl,x
+        jsr putc
+        lda lamp_lbl+1,x
+        jsr putc
+        lda lamp_lbl+2,x
+        jsr putc
+@same:  rts
+
+; set_verdict: A = 0 standby, 1 online, 2 no adapter
+set_verdict:
+        cmp verdict_prev
+        beq @same
+        sta verdict_prev
+        ldx #ROW_VERDICT
+        ldy #2
+        jsr gotoxy
+        ldx verdict_prev
+        lda verd_col,x
+        jsr putc
+        lda verd_lo,x
+        ldy verd_hi,x
+        jmp prstr
+@same:  rts
 
 ; ---- LOG page dynamic part -------------------------------------------------
 ; 6 rows x 8 bytes hex + text (last 48 bytes), then 4 rows x 36 chars text
@@ -1122,18 +1339,6 @@ dump_txt:
         bne @l
         rts
 
-; print string (A/Y) in light green
-pr_on:  pha
-        lda #LGREEN
-        jsr putc
-        pla
-        jmp prstr
-; print string (A/Y) in grey
-pr_off: pha
-        lda #GREY
-        jsr putc
-        pla
-        jmp prstr
 ; A = flag (0/non-0), X/Y = string: red if set, grey if clear
 pr_flag:
         cmp #0
@@ -1183,11 +1388,12 @@ handle_key:
         pha
         rts                    ; "jump" to the handler via the stack
 
-NKEYS = 8
-key_tab: .byte "DRBICTAQ"
+NKEYS = 9
+key_tab: .byte "DRBICTAQS"
 ; addresses minus 1, because RTS adds 1
 key_jmp: .word key_dtr-1, key_rts-1, key_baud-1, key_init-1
          .word key_clear-1, key_test-1, key_at-1, key_quit-1
+         .word key_sweep-1
 
 ; A = page number
 set_page:
@@ -1238,7 +1444,10 @@ key_rts:
         jmp msg
 
 key_baud:
-        ldx baud_idx
+        lda have_acia
+        bne :+
+        jmp noacia
+:       ldx baud_idx
         inx
         cpx #NBAUD
         bne @ok
@@ -1270,6 +1479,9 @@ key_test:
         lda have_acia
         bne :+
         jmp noacia
+:       jsr dtr_is_on
+        bne :+
+        jmp dtroff
 :       lda #0
         sta tx_timeout
         ldx #16
@@ -1279,9 +1491,11 @@ key_test:
         jsr send_byte
         pla
         tax
+        lda tx_timeout         ; one timeout is enough: do not freeze 16 times
+        bne @end
         dex
         bne @l
-        lda tx_timeout
+@end:   lda tx_timeout
         beq :+
         jmp txfail
 :       lda #<m_test
@@ -1292,19 +1506,135 @@ key_at:
         lda have_acia
         bne :+
         jmp noacia
+:       jsr dtr_is_on
+        bne :+
+        jmp dtroff
 :       lda #0
         sta tx_timeout
-        lda #'A'
-        jsr send_byte
-        lda #'T'
-        jsr send_byte
-        lda #$0d
-        jsr send_byte
+        jsr send_at
         lda tx_timeout
         beq :+
         jmp txfail
 :       lda #<m_at
         ldy #>m_at
+        jmp msg
+
+; "AT" + CR; stops at the first timeout
+send_at:
+        lda #'A'
+        jsr send_byte
+        lda tx_timeout
+        bne @x
+        lda #'T'
+        jsr send_byte
+        lda tx_timeout
+        bne @x
+        lda #$0d
+        jsr send_byte
+@x:     rts
+
+; ===================== baud sweep =========================================
+; Try every rate: send CR (ends whatever garbage the last rate left in
+; tcpser's command buffer), then AT + CR, and look for "OK" in what comes
+; back. Stops at the first rate that answers and leaves the chip there.
+key_sweep:
+        lda have_acia
+        bne :+
+        jmp noacia
+:       jsr dtr_is_on
+        bne :+
+        jmp dtroff
+:       lda baud_idx
+        sta sw_orig
+        lda #<m_sweep
+        ldy #>m_sweep
+        jsr msg
+        lda #0
+        sta baud_idx
+@rate:  jsr apply_baud
+        jsr refresh            ; shows the rate being tried
+        lda #0
+        sta tx_timeout
+        lda #$0d
+        jsr send_byte
+        lda tx_timeout
+        bne @fail
+        lda #12                ; 0.2 s: let an ERROR for the garbage pass
+        jsr wait_jiffies
+        lda rxhead
+        sta sw_mark
+        jsr send_at
+        lda tx_timeout
+        bne @fail
+        lda #45                ; 0.75 s for the answer
+        jsr wait_ok
+        bcs @found
+        inc baud_idx
+        lda baud_idx
+        cmp #NBAUD
+        bne @rate
+        lda sw_orig            ; nobody answered: back to where we were
+        sta baud_idx
+        jsr apply_baud
+        jsr refresh
+        lda #<m_swnone
+        ldy #>m_swnone
+        jmp msg
+@found: jsr refresh
+        lda #<m_swok
+        ldy #>m_swok
+        jmp msg
+@fail:  lda sw_orig
+        sta baud_idx
+        jsr apply_baud
+        jmp txfail
+
+; wait A jiffies, keeping the receiver served
+wait_jiffies:
+        sta sw_wait
+        lda JIFFY
+        sta sw_t0
+@l:     jsr poll_rx
+        lda JIFFY
+        sec
+        sbc sw_t0
+        cmp sw_wait
+        bcc @l
+        rts
+
+; wait up to A jiffies for "OK" among the bytes received since sw_mark.
+; C=1 when found.
+wait_ok:
+        sta sw_wait
+        lda JIFFY
+        sta sw_t0
+@l:     jsr poll_rx
+        ldx sw_mark
+@s:     cpx rxhead
+        beq @none
+        lda rxbuf,x
+        and #$7f
+        inx
+        cmp #'O'
+        bne @s
+        cpx rxhead
+        beq @none
+        lda rxbuf,x
+        and #$7f
+        cmp #'K'
+        bne @s                 ; this byte may itself be an 'O': look again
+        sec
+        rts
+@none:  lda JIFFY
+        sec
+        sbc sw_t0
+        cmp sw_wait
+        bcc @l
+        clc
+        rts
+
+dtroff: lda #<m_dtroff
+        ldy #>m_dtroff
         jmp msg
 
 txfail: lda #<m_txfail
@@ -1316,6 +1646,9 @@ noacia: lda #<m_noacia
         jmp msg
 
 key_quit:
+        jsr unhook_vectors     ; receiver interrupt off, KERNAL vectors back
+        lda #$09
+        jsr CHROUT             ; SHIFT + C= works again
         lda #14                ; restore the default C64 look
         sta VBORDER
         lda #6
@@ -1463,6 +1796,10 @@ prchar:
         and #$7f
         cmp #$20
         bcc @dot
+        cmp #$22               ; a quote would put the KERNAL editor in quote
+        bne :+                 ; mode: colour codes then print as glyphs
+        lda #$27
+:
         cmp #$7f
         beq @dot
         cmp #$61
@@ -1479,6 +1816,23 @@ have_acia:   .byte 0
 page:        .byte PG_MON
 baud_idx:    .byte DEF_BAUD
 last_status: .byte 0
+lamp_prev:   .res NLAMPS, $ff
+lamp_c:      .byte 0
+lamp_i:      .byte 0
+verdict_prev:.byte $ff
+prev_rx:     .byte 0
+prev_tx:     .byte 0
+isr_status:  .byte 0
+hooked:      .byte 0
+isr_mode:    .byte 0          ; 0 polled, 1 NMI, 2 IRQ (set by the handlers)
+old_irq:     .word 0
+old_nmi:     .word 0
+sb_byte:     .byte 0
+sb_try:      .byte 0
+sw_orig:     .byte 0
+sw_mark:     .byte 0
+sw_wait:     .byte 0
+sw_t0:       .byte 0
 last_cmd:    .byte 0
 last_tick:   .byte 0
 err_latched: .byte 0
@@ -1522,11 +1876,21 @@ tb_help:  .byte " F7 HELP ", 0         ;  9
 
 ; title bar: exactly 38 characters (inner width), symmetric shading
 t_title:  .byte G_SHADE, G_SHADE, G_SHADE, G_SHADE, G_SHADE, " "
-          .byte "TCPSER LINK ANALYZER  V0.2"
+          .byte "TCPSER LINK ANALYZER  V0.3"
           .byte " ", G_SHADE, G_SHADE, G_SHADE, G_SHADE, G_SHADE, 0
 ; section titles (inlaid in the separators)
 t_regs:   .byte " 6551 REGISTERS ", 0
-t_link:   .byte " LINK TEST ", 0
+t_link:   .byte " LAST RECEIVED ", 0
+t_lamps:  .byte " LINE ", 0
+; lamp columns (3 wide, 5 apart) and names, 4 bytes each
+lamp_xpos:.byte 3, 8, 13, 18, 23, 28, 33
+lamp_lbl: .byte "DCD", 0, "DSR", 0, "DTR", 0, "RTS", 0, " RX", 0, " TX", 0, "ERR", 0
+verd_col: .byte LGREY, LGREEN, RED
+verd_lo:  .byte <v_stby, <v_online, <v_none
+verd_hi:  .byte >v_stby, >v_online, >v_none
+v_stby:   .byte "    --- STANDBY: NO CARRIER ---     ", 0
+v_online: .byte RVON, "   >>> ONLINE: CARRIER DETECT <<<   ", RVOFF, 0
+v_none:   .byte "NO 6551 FOUND: CHECK CART + JUMPERS ", 0
 t_keys:   .byte " KEYS ", 0
 t_howto:  .byte " HOW TO ", 0
 t_dump:   .byte " RX HEX DUMP - LAST 48 BYTES ", 0
@@ -1538,7 +1902,6 @@ t_swap:   .byte " SWIFTLINK PIN SWAP ", 0
 t_adapter:.byte "ADAPTER ", 0
 t_found:  .byte "6551 ACIA AT", 0
 t_none:   .byte "NONE AT $DE00 OR $DF00", 0
-t_nolive: .byte "NO 6551 FOUND: CHECK CART + JUMPERS", 0
 t_baud:   .byte "BAUD    ", 0
 t_rate:   .byte "8N1  (SWIFTLINK RATE)", 0
 t_status: .byte "STATUS $", 0
@@ -1547,7 +1910,7 @@ t_cmd:    .byte "COMMAND $", 0
 t_02:     .byte "02=", 0
 t_lastrx: .byte "LAST RX  ", 0
 t_astext: .byte "AS TEXT  ", 0
-t_menu1:  .byte "[D] DTR  [R] RTS  [B] BAUD  [I] INIT", 0
+t_menu1:  .byte "[D] DTR [R] RTS [B] BAUD [S] SWEEP [I] INIT", 0
 t_menu2:  .byte "[T] SEND U  [A] SEND AT  [C] CLR  [Q] QUIT", 0
 t_hintline:.byte "F1-F7 OR 1-4 PAGES   Q QUIT TO BASIC", 0
 t_footer: .byte "DCD/DSR = CABLE STATE (6551 BITS 6/5)", 0
@@ -1568,7 +1931,7 @@ w4a:      .byte "   CTS ", 0
 w4b:      .byte " RTS", 0
 w5a:      .byte "   DTR ", 0
 w5b:      .byte " DCD  <- CARRIER", 0
-w6a:      .byte "   DCD ", 0
+w6a:      .byte "   DSR ", 0
 w6b:      .byte " DTR  <- HANG-UP", 0
 w7a:      .byte "   GND ", 0
 w7b:      .byte " GND", 0
@@ -1578,43 +1941,26 @@ w_swap2:  .byte "CABLE DSR -> 6551 DCD PIN (BIT 5)", 0
 ; help page: 4 key rows (prmenu syntax) + 6 how-to rows
 hk_lo:    .byte <hk1, <hk2, <hk3, <hk4
 hk_hi:    .byte >hk1, >hk2, >hk3, >hk4
-hk1:      .byte "[D] TOGGLE DTR     [R] TOGGLE RTS", 0
-hk2:      .byte "[B] NEXT BAUD      [I] RESET ACIA 8N1", 0
+hk1:      .byte "[D] [R] DTR, RTS   [I] RESET ACIA 8N1", 0
+hk2:      .byte "[B] NEXT BAUD      [S] FIND THE BAUD", 0
 hk3:      .byte "[T] SEND 16 X $55  [A] SEND AT + CR", 0
 hk4:      .byte "[C] CLEAR LOG      [Q] QUIT TO BASIC", 0
 hh_lo:    .byte <hh1, <hh2, <hh3, <hh4, <hh5, <hh6
 hh_hi:    .byte >hh1, >hh2, >hh3, >hh4, >hh5, >hh6
 hh1:      .byte "1 PC: TCPSER -D /DEV/TTYUSB0 -S 2400", 0
-hh2:      .byte "2 PRESS A. OK IN LAST RX = BAUD OK.", 0
-hh3:      .byte "  ELSE PRESS B AND RETRY. FRAMING", 0
-hh4:      .byte "  ERRS > 0 MEANS THE BAUD IS WRONG.", 0
+hh2:      .byte "2 PRESS S: TRIES EVERY RATE UNTIL", 0
+hh3:      .byte "  TCPSER ANSWERS OK. OR B, THEN A.", 0
+hh4:      .byte "  FRAMING > 0 = THE BAUD IS WRONG.", 0
 hh5:      .byte "3 TOGGLE D/R: WATCH TCPSER'S CONTROL", 0
 hh6:      .byte "  LINE LOG TO MAP THE CABLE. F3=LOG", 0
 
-l_dcd:    .byte "DCD:", 0
-l_dsr:    .byte " DSR:", 0
-l_dtr:    .byte " DTR:", 0
-l_rts:    .byte " RTS:", 0
-l_rx:     .byte "RX:", 0
-l_tx:     .byte "  TX:", 0
-l_err:    .byte "  ERR:", 0
 l_txc:    .byte "TX ", 0
-l_rxc:    .byte "  RX ", 0
-l_frc:    .byte "  FRAMING ", 0
+l_rxc:    .byte " RX ", 0
+l_frc:    .byte " FRM ", 0
 
 ; NOTE: character set 1 renders lowercase ASCII as graphics, so every state
 ; word is uppercase; "off" states are distinguished by colour (grey).
-s_carrier:.byte "CARRIER", 0
-s_nocar:  .byte "NONE   ", 0
-s_ready:  .byte "READY", 0
-s_off5:   .byte "OFF  ", 0
-s_on3:    .byte "ON ", 0
-s_off3:   .byte "OFF", 0
-s_data:   .byte "DATA", 0
-s_idle:   .byte "IDLE", 0
-s_busy:   .byte "BUSY ", 0
 s_par:    .byte " PAR", 0
-s_frm:    .byte " FRM", 0
 s_ovr:    .byte " OVR", 0
 
 m_hello:  .byte "READY. PRESS A TO SEND AT TO TCPSER.", 0
@@ -1623,10 +1969,14 @@ m_dtr_off:.byte "DTR DROPPED", 0
 m_rts_on: .byte "RTS ASSERTED", 0
 m_rts_off:.byte "RTS DROPPED", 0
 m_baud:   .byte "BAUD CHANGED, CHIP REPROGRAMMED", 0
-m_init:   .byte "ACIA RESET: 8N1, DTR+RTS ON, NO IRQ", 0
+m_init:   .byte "ACIA RESET: 8N1, DTR+RTS ON", 0
 m_clear:  .byte "LOG AND COUNTERS CLEARED", 0
 m_test:   .byte "SENT 16 X $55 (U) AUTO-BAUD PATTERN", 0
 m_at:     .byte "SENT AT+CR. WATCH LAST RX FOR OK.", 0
 m_txfail: .byte "TX TIMEOUT: TRANSMITTER NOT READY", 0
 m_noacia: .byte "NO 6551 DETECTED", 0
+m_dtroff: .byte "DTR IS OFF: CANNOT SEND. PRESS D", 0
+m_sweep:  .byte "SWEEP: SENDING AT AT EVERY RATE ...", 0
+m_swok:   .byte "SWEEP: TCPSER ANSWERS AT THIS BAUD", 0
+m_swnone: .byte "SWEEP: NO ANSWER AT ANY RATE", 0
 m_bye:    .byte "73! LINK ANALYZER DONE.", $0d, 0
