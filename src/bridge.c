@@ -949,11 +949,17 @@ static void *gate_thread(void *arg) {
   int result = GATE_PASS;
   int baud = -1;
 
+  // 1) banner immediately upon TCP accept (BEFORE any serial/modem traffic).
+  //    Every caller gets it, allowlisted or not: it is the BBS's front door.
+  send_preconnect_banner(cfg);
   if(!cfg->gate_trusted) {
-    // 1) banner immediately upon TCP accept (BEFORE any serial/modem traffic)
-    send_preconnect_banner(cfg);
     // 2) optional bot gate
     result = preconnect_gate(g);
+  } else if(cfg->gate_mode != 0) {
+    // allowlisted: nothing to type, but the same screens in the same order.
+    // A short pause first, or the granted screen wipes the banner unseen.
+    usleep(1500000);
+    if(!cfg->gate_abort) send_access_granted(cfg, g->fd, 400000);
   }
   if(result == GATE_PASS) {
     baud = baud_menu_ask(g);

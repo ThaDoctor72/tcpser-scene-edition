@@ -439,3 +439,13 @@
             lamps and an ONLINE / STANDBY bar; a received quote no longer
             breaks the display; T and A refuse to "send" with DTR off; the
             framing counter counts bytes, not polls; cable page shows DSR
+1.4.5
+  BANNER:   the pre-connect banner (-P, or the built-in one) is sent to every
+            caller. An allowlisted address used to skip it together with the
+            gate; it now sees the banner, then the access-granted screen,
+            without having to type anything
+  BUSY:     a caller who gets the all-lines-busy screen (-B) stays connected
+            for --busy-hold seconds (default 8, 0 = hang up at once) so the
+            picture can be seen before the terminal program prints its own
+            "disconnected" line and scrolls it. At most 8 callers are held at
+            a time

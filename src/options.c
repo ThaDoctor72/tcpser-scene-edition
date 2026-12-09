@@ -75,6 +75,8 @@ const opt_desc OPTS[] = {
   { 'C', "connect-remote", OPT_ARG, "FILE", G_EVENT, "connect screen -> caller", "Sent to the caller on connect.", NULL, 1 },
   { 'N', "no-answer", OPT_ARG, "FILE", G_EVENT, "no-answer screen -> caller", "Sent to the caller when nobody answers.", NULL, 1 },
   { 'B', "busy", OPT_ARG, "FILE", G_EVENT, "all-lines-busy screen -> caller", "Sent to the caller when every line is busy.", NULL, 0 },
+  { LO_BUSY_HOLD, "busy-hold", OPT_ARG, "SECONDS", G_EVENT, "keep a busy caller connected this long [8]",
+    "How long a caller who got the busy screen stays connected before tcpser hangs up (default 8 s, 0 = at once, max 60). Terminal programs print their own \"disconnected\" line when the call drops, which scrolls a full-screen picture; the hold gives the caller time to see it first.", NULL, 0 },
   { 'T', "timeout-screen", OPT_ARG, "FILE", G_EVENT, "inactivity-timeout screen -> caller", "Sent to the caller on inactivity timeout.", NULL, 1 },
 
   { 'l', "log-level", OPT_ARG, "0-7", G_LOG, "0 none, 1 fatal .. 4 info .. 7 trace [0]",
@@ -115,7 +117,7 @@ const opt_desc OPTS[] = {
   { LO_BLOCKLIST, "blocklist", OPT_ARG, "FILE", G_FILES, "persistent IP blocklist [./tcpser.blocklist]",
     "Persistent IP blocklist (default `tcpser.blocklist` in the working directory).", "TCPSER_BLOCKLIST", 0 },
   { LO_ALLOWLIST, "allowlist", OPT_ARG, "FILE", G_FILES, "IPs that skip blocklist, rate limit and gate",
-    "Allowlist of IPs that skip the blocklist, the rate limiter and the gate (default `tcpser.allowlist` in the working directory).", "TCPSER_ALLOWLIST", 0 },
+    "Allowlist of IPs that skip the blocklist, the rate limiter and the gate; they still see the banner (default `tcpser.allowlist` in the working directory).", "TCPSER_ALLOWLIST", 0 },
   { LO_IP232_BIND, "ip232-bind", OPT_ARG, "ADDR", G_FILES, "bind address of the -v listener [127.0.0.1]",
     "Bind address of the `-v` (ip232) listener (default `127.0.0.1`).", "TCPSER_IP232_BIND", 0 },
   { 'Z', "analyze", OPT_FLAG, NULL, G_FILES, "RS232 analyzer (diagnose wiring; needs -d)",

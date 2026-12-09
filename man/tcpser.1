@@ -122,6 +122,9 @@ Sent to the caller when nobody answers.
 \fB\-B\fP, \fB\-\-busy\fP \fIFILE\fP
 Sent to the caller when every line is busy.
 .TP
+\fB\-\-busy\-hold\fP \fISECONDS\fP
+How long a caller who got the busy screen stays connected before tcpser hangs up (default 8 s, 0 = at once, max 60). Terminal programs print their own "disconnected" line when the call drops, which scrolls a full\-screen picture; the hold gives the caller time to see it first.
+.TP
 \fB\-T\fP, \fB\-\-timeout\-screen\fP \fIFILE\fP
 Sent to the caller on inactivity timeout.
 .SS "Logging"
@@ -187,7 +190,7 @@ Draw the terminal dashboard with ASCII glyphs even in a UTF\-8 locale. Also the 
 Persistent IP blocklist (default \fBtcpser.blocklist\fP in the working directory). Also the environment variable \fBTCPSER_BLOCKLIST\fP.
 .TP
 \fB\-\-allowlist\fP \fIFILE\fP
-Allowlist of IPs that skip the blocklist, the rate limiter and the gate (default \fBtcpser.allowlist\fP in the working directory). Also the environment variable \fBTCPSER_ALLOWLIST\fP.
+Allowlist of IPs that skip the blocklist, the rate limiter and the gate; they still see the banner (default \fBtcpser.allowlist\fP in the working directory). Also the environment variable \fBTCPSER_ALLOWLIST\fP.
 .TP
 \fB\-\-ip232\-bind\fP \fIADDR\fP
 Bind address of the \fB\-v\fP (ip232) listener (default \fB127.0.0.1\fP). Also the environment variable \fBTCPSER_IP232_BIND\fP.

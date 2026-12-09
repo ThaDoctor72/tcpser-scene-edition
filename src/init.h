@@ -17,6 +17,9 @@ typedef struct {
   char name[32];         /* display name for logging */
 } port_config;
 
+/* seconds a caller stays connected after the all-lines-busy screen (--busy-hold) */
+extern int busy_hold_seconds;
+
 void print_help(char *name);
 /* The startup summary; also what `tcpser check` prints. */
 void print_config_summary(FILE *out, modem_config cfg[], int modem_count, port_config ports[], int port_count);

@@ -25,6 +25,8 @@
 
 static int g_check_mode = 0;      /* `tcpser check ...`: validate, print, exit 0; no files are created */
 
+int busy_hold_seconds = 8;
+
 static void usage_error(const char *name, const char *fmt, ...) __attribute__((format(printf, 2, 3), noreturn));
 static void usage_error(const char *name, const char *fmt, ...) {
   va_list ap;
@@ -376,6 +378,9 @@ int init(int argc,
       case 'O':
         if(g_check_mode) { opt_writable(argv[0], opt, optarg); connlog_set_path(optarg); }
         else connlog_init(optarg);
+        break;
+      case LO_BUSY_HOLD:
+        busy_hold_seconds = opt_clamp(opt, opt_int(argv[0], opt, optarg), 0, 60);
         break;
       case LO_ANSWER_TIMEOUT:
         cfg[i].incoming_answer_timeout = opt_clamp(opt, opt_int(argv[0], opt, optarg), 1, 120);

@@ -843,8 +843,10 @@ def t_allow_api():
         assert b'"allowlist":["203.0.113.9","127.0.0.1"]' in status(), "allowlist missing from /api/status"
         # allowed: the modem rings without the BACKSPACE gate
         v = srv.vice(); c = srv.caller()
-        r = rd(v, 3.0, until=b"RING")
+        r = rd(v, 4.0, until=b"RING")
         assert b"RING" in r, f"allowed caller still had to pass the gate: {r!r}"
+        seen = rd(c, 1.0)
+        assert b"READY." in seen, f"allowed caller did not get the pre-connect banner: {seen[:80]!r}"
         c.close(); v.close(); time.sleep(0.5)
         r = post(b"/api/unallow/127.0.0.1")
         assert r.startswith(b"HTTP/1.1 200") and b'"changed":true' in r, r[:200]
@@ -914,6 +916,43 @@ def t_tui():
         if p.poll() is None:
             p.kill(); p.wait()
         os.close(m)
+
+
+@test("all lines busy (-B): the busy screen arrives whole and the caller is held for --busy-hold before the hang-up")
+def t_busy_hold():
+    tmp = tempfile.mkdtemp(prefix="tcpser-busy-")
+    art = os.path.join(tmp, "busy.seq")
+    payload = bytes(range(1, 255)) * 8          # 2032 bytes, every value a .seq can hold
+    with open(art, "wb") as f:
+        f.write(payload)
+    srv = Server("-i", "S0=1", "-B", art, "--busy-hold", "2")
+    try:
+        v = srv.vice()
+        first = srv.caller()
+        rd(v, 3.0, until=b"CONNECT")            # the only line is taken
+        t0 = time.time()
+        second = srv.caller()
+        got = b""
+        second.settimeout(6)
+        while True:
+            try:
+                d = second.recv(4096)
+            except socket.timeout:
+                raise AssertionError("busy caller was never hung up")
+            if not d:
+                break
+            got += d
+        held = time.time() - t0
+        assert got == payload, f"busy screen damaged: {len(got)} of {len(payload)} bytes"
+        assert 1.5 < held < 4.5, f"busy caller was hung up after {held:.1f}s, expected about 2"
+        # a caller who leaves on their own frees the hold slot at once; the line still works
+        third = srv.caller(); third.close()
+        first.sendall(b"still here"); r = rd(v, 2.0)
+        assert b"still here" in strip232(r), f"first call was disturbed: {r!r}"
+        first.close(); v.close()
+        assert srv.alive()
+    finally:
+        srv.stop()
 
 
 @test("ip232: DCD state is sent to an emulator when it attaches")

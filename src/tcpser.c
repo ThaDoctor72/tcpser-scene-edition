@@ -9,6 +9,9 @@
 
 #include <sys/param.h>
 #include <pthread.h>
+#include <poll.h>
+#include <errno.h>
+#include <sys/socket.h>
 
 #include "bridge.h"
 #include "debug.h"
@@ -81,6 +84,67 @@ static void dump_stats(int modem_count) {
   fprintf(stderr, "  Gate passed:  %lu\n", pass);
   fprintf(stderr, "  Gate failed:  %lu\n", fail);
   fprintf(stderr, "  ================================\n\n");
+}
+
+/* All lines busy: send the busy screen and hang up. The hang-up is delayed
+ * by --busy-hold seconds: a terminal program prints its own "disconnected"
+ * line the moment the call drops, and that scrolls a full-screen picture
+ * before anyone has seen it. Done on a short-lived thread so the main loop
+ * never waits; at most BUSY_HOLD_MAX callers are held at a time, the rest are
+ * closed at once (a flood of connections must not pile up threads). */
+#define BUSY_HOLD_MAX 8
+typedef struct { int fd; char file[255]; } busy_ctx;
+static pthread_mutex_t busy_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int busy_held = 0;
+
+static void busy_send(int fd, const char *file) {
+  // No tracing on this data output
+  if(strlen(file) < 1) ip_write(fd, (unsigned char *)MDM_BUSY, strlen(MDM_BUSY));
+  else writeFile((char *)file, fd);
+}
+
+static void *busy_thread(void *arg) {
+  busy_ctx *b = (busy_ctx *)arg;
+  busy_send(b->fd, b->file);
+  long long end = mono_ms() + (long long)busy_hold_seconds * 1000;
+  for(;;) {
+    long long left = end - mono_ms();
+    if(left <= 0) break;
+    struct pollfd p; p.fd = b->fd; p.events = POLLIN; p.revents = 0;
+    int rc = poll(&p, 1, left > 500 ? 500 : (int)left);
+    if(rc < 0 && errno != EINTR) break;
+    if(rc > 0) {
+      unsigned char junk[256];
+      ssize_t n = recv(b->fd, junk, sizeof(junk), 0);   /* discard; 0 = the caller left */
+      if(n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) break;
+    }
+  }
+  close(b->fd);
+  free(b);
+  pthread_mutex_lock(&busy_mutex);
+  busy_held--;
+  pthread_mutex_unlock(&busy_mutex);
+  return NULL;
+}
+
+static void busy_caller(int fd, const char *file) {
+  busy_ctx *b = NULL;
+  int hold = 0;
+  if(busy_hold_seconds > 0) {
+    pthread_mutex_lock(&busy_mutex);
+    if(busy_held < BUSY_HOLD_MAX) { busy_held++; hold = 1; }
+    pthread_mutex_unlock(&busy_mutex);
+  }
+  if(hold) b = (busy_ctx *)calloc(1, sizeof(*b));
+  if(!b) {
+    if(hold) { pthread_mutex_lock(&busy_mutex); busy_held--; pthread_mutex_unlock(&busy_mutex); }
+    busy_send(fd, file);
+    close(fd);
+    return;
+  }
+  b->fd = fd;
+  snprintf(b->file, sizeof(b->file), "%s", file);
+  spawn_thread((void *)busy_thread, (void *)b, "BUSY");
 }
 
 int main(int argc, char *argv[]) {
@@ -284,15 +348,7 @@ int main(int argc, char *argv[]) {
             LOG(LOG_DEBUG, "No available modems for %s, send busy and close", ports[port_idx].name);
             // no connections.., accept and print error
             cSocket = ip_accept(ports[port_idx].socket);
-            if(cSocket > -1) {
-              // No tracing on this data output
-              if(strlen(all_busy) < 1) {
-                ip_write(cSocket, (unsigned char *)MDM_BUSY, strlen(MDM_BUSY));
-              } else {
-                writeFile(all_busy, cSocket);
-              }
-              close(cSocket);
-            }
+            if(cSocket > -1) busy_caller(cSocket, all_busy);
           }
         }
         break;  /* Only handle one port per loop iteration */

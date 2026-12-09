@@ -195,6 +195,7 @@ speed  = 38400
 | `-C`, `--connect-remote FILE` | `connect-remote` | Sent to the caller on connect. |
 | `-N`, `--no-answer FILE` | `no-answer` | Sent to the caller when nobody answers. |
 | `-B`, `--busy FILE` | `busy` | Sent to the caller when every line is busy. |
+| `--busy-hold SECONDS` | `busy-hold` | How long a caller who got the busy screen stays connected before tcpser hangs up (default 8 s, 0 = at once, max 60). Terminal programs print their own "disconnected" line when the call drops, which scrolls a full-screen picture; the hold gives the caller time to see it first. |
 | `-T`, `--timeout-screen FILE` | `timeout-screen` | Sent to the caller on inactivity timeout. |
 
 **Logging**
@@ -235,7 +236,7 @@ speed  = 38400
 | Option | Config key | Description |
 |--------|------------|-------------|
 | `--blocklist FILE` | `blocklist` | Persistent IP blocklist (default `tcpser.blocklist` in the working directory). Also `TCPSER_BLOCKLIST`. |
-| `--allowlist FILE` | `allowlist` | Allowlist of IPs that skip the blocklist, the rate limiter and the gate (default `tcpser.allowlist` in the working directory). Also `TCPSER_ALLOWLIST`. |
+| `--allowlist FILE` | `allowlist` | Allowlist of IPs that skip the blocklist, the rate limiter and the gate; they still see the banner (default `tcpser.allowlist` in the working directory). Also `TCPSER_ALLOWLIST`. |
 | `--ip232-bind ADDR` | `ip232-bind` | Bind address of the `-v` (ip232) listener (default `127.0.0.1`). Also `TCPSER_IP232_BIND`. |
 | `-Z`, `--analyze` | `analyze` | RS232 analyzer: diagnose adapter wiring (needs `-d`). |
 <!-- options:end -->
