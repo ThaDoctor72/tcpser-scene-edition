@@ -1011,6 +1011,18 @@ int accept_connection(modem_config *cfg) {
       LOG(LOG_INFO, "Blocked IP %s tried to connect", cfg->line_data.peer_ip);
       dashboard_stat_blocked(cfg->line_data.peer_ip);
       connlog_event(cfg->line_data.peer_ip, CONNLOG_BLOCKED);
+	  const char *block_screen = getenv("TCPSER_BLOCK_SCREEN");
+
+		if(block_screen && block_screen[0]) {
+			struct stat st;
+			if(stat(block_screen, &st) == 0 &&
+				S_ISREG(st.st_mode) &&
+				st.st_size <= 4096) {
+					LOG(LOG_INFO, "Sending blocked caller screen");
+					(void)writeFile((char *)block_screen,
+									cfg->line_data.fd);
+    }
+}
       line_disconnect(&cfg->line_data);
       LOG_EXIT();
       return 0;
