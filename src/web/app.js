@@ -114,8 +114,9 @@
     lines.forEach((l) => {
       const pre = document.createElement("pre"); pre.className = "rec";
       pre.append(pad(l.id, 2, true) + " " + pad(l.device, 17) + " " + pad(l.speed, 5, true) + " ");
-      pre.append(span(l.state === "connected" ? "st-on" : "st-off", pad(l.state === "connected" ? "CARRIER" : "IDLE", 8)));
-      pre.append(" " + pad(l.state === "connected" ? l.peer : "", 16) + " " + pad(l.state === "connected" ? fmtDur(l.session_s) : "", 5, true) + " ");
+      const state = l.state === "connected" ? "CARRIER" : l.state === "maintenance" ? "MAINT" : l.state.toUpperCase();
+      pre.append(span(l.state === "connected" ? "st-on" : l.state === "maintenance" ? "res-MAINTENANCE" : l.state === "offline" ? "res-BLOCKED" : l.state === "recovery" ? "res-BUSY" : "st-off", pad(state, 8)));
+      pre.append(" " + pad(l.state === "connected" ? l.peer : "", 16) + " " + pad(l.state === "connected" ? fmtDur(l.session_s) : l.state === "recovery" ? fmtDur(l.recovery_s) : "", 5, true) + " ");
       pre.append(span("in", pad(l.state === "connected" ? fmtBytes(l.bytes_in) : "", 6, true)), " ", span("out", pad(l.state === "connected" ? fmtBytes(l.bytes_out) : "", 7, true)), "  ");
       pre.append(span(l.dcd ? "led" : "led-off", l.dcd ? "●" : "○"), "   ", span(l.dtr ? "led" : "led-off", l.dtr ? "●" : "○"));
       if (l.state === "connected") {
@@ -124,6 +125,15 @@
         b.onclick = () => ask(`HANG UP LINE ${l.id} (${l.peer})?`, () => act(`/api/line/${l.id}/hangup`, `LINE ${l.id} HUNG UP`));
         pre.append(b);
       }
+      const hookAction = l.offline ? "online" : "offline";
+      const hook = actBtn(hookAction.toUpperCase(), l.offline ? "ok" : "", () =>
+        ask(`SET LINE ${l.id} ${hookAction.toUpperCase()}?`, () => act(`/api/line/${l.id}/${hookAction}`, `LINE ${l.id}: ${hookAction.toUpperCase()} REQUESTED`)));
+      hook.disabled = l.occupied || l.maintenance;
+      const maintAction = l.maintenance ? "resume" : "maintenance";
+      const maint = actBtn(l.maintenance ? "RESUME" : "MAINTENANCE", l.maintenance ? "ok" : "maint", () =>
+        ask(`LINE ${l.id}: ${l.maintenance ? "CLEAR MAINTENANCE" : "ENABLE MAINTENANCE (NEW CALLS REJECTED)"}?`, () =>
+          act(`/api/line/${l.id}/${maintAction}`, `LINE ${l.id}: MAINTENANCE ${l.maintenance ? "CLEARED" : "ENABLED"}`)));
+      pre.append("  ", hook, " ", maint);
       host.appendChild(pre);
     });
     if (!lines.length) host.append(span("empty", "NO LINES CONFIGURED"));
@@ -131,6 +141,14 @@
   const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
   function actBtn(text, cls, fn) { const b = document.createElement("button"); b.type = "button"; b.className = "act" + (cls ? " " + cls : ""); b.textContent = text; b.onclick = fn; return b; }
   const allowIp = (ip) => ask(`ALLOW ${ip}? IT WILL SKIP THE GATE AND THE BLOCKLIST`, () => act("/api/allow/" + ip, `${ip} ALLOWED`));
+  const blockIp = (ip) => ask(`PERMANENTLY BLOCK ${ip}? FUTURE CALLS WILL BE REJECTED`, () => act("/api/block/" + ip, `${ip} BLOCKED`));
+  const unblockIp = (ip) => ask(`REMOVE PERMANENT BLOCK FOR ${ip}?`, () => act("/api/unblock/" + ip, `${ip} UNBLOCKED`));
+  $("block-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = $("block-ip"), ip = f.value.trim();
+    if (!IPV4.test(ip)) { msg("NOT AN IPV4 ADDRESS: " + (ip || "(EMPTY)"), "err"); return; }
+    f.value = ""; f.blur(); blockIp(ip);
+  });
   const unallowIp = (ip) => ask(`REMOVE ${ip} FROM THE ALLOWLIST?`, () => act("/api/unallow/" + ip, `${ip} REMOVED FROM THE ALLOWLIST`));
   function renderAllowlist(al) {
     const ul = $("allowlist"); ul.textContent = ""; $("allow-empty").hidden = al.length > 0; $("allow-count").textContent = al.length ? String(al.length) : "";
@@ -142,15 +160,19 @@
     if (!IPV4.test(ip)) { msg("NOT AN IPV4 ADDRESS: " + (ip || "(EMPTY)"), "err"); return; }
     f.value = ""; f.blur(); allowIp(ip);
   });
-  function renderCallers(hist, allowed) {
+  function renderCallers(hist, allowed, blocked) {
     const host = $("callers"); host.textContent = ""; $("callers-empty").hidden = hist.length > 0;
     hist.forEach((h) => {
       const pre = document.createElement("pre"); pre.className = "rec";
       pre.append(span("t", pad(timeOf(h.time), 8) + " " + pad(dateOf(h.time), 10)), " " + pad(h.ip, 16) + " ");
       pre.append(span("res-" + h.result, pad(h.result.replace("_", " "), 13)));
       pre.append(" " + pad(h.duration ? fmtDur(h.duration) : "", 5, true) + " ", span("in", pad(h.bytes_in ? fmtBytes(h.bytes_in) : "", 6, true)), " ", span("out", pad(h.bytes_out ? fmtBytes(h.bytes_out) : "", 7, true)), "  ");
-      if (allowed.includes(h.ip)) pre.append(span("allowed", "ALLOWED"));
-      else if (IPV4.test(h.ip)) pre.append(actBtn("ALLOW", "ok", () => allowIp(h.ip)));
+      if (allowed.includes(h.ip)) pre.append(span("allowed", "ALLOWED"), " ", actBtn("REMOVE", "", () => unallowIp(h.ip)));
+      else if (IPV4.test(h.ip)) {
+        pre.append(actBtn("ALLOW", "ok", () => allowIp(h.ip)), " ");
+        if (blocked.some((b) => b.ip === h.ip && b.kind === "permanent")) pre.append(actBtn("UNBLOCK", "", () => unblockIp(h.ip)));
+        else pre.append(actBtn("BLOCK", "", () => blockIp(h.ip)));
+      }
       host.appendChild(pre);
     });
   }
@@ -171,6 +193,8 @@
     $("fkeys").querySelector('[data-f="F9"]').disabled = !bl.some((b) => b.kind === "timed");
     bl.forEach((b) => { const li = document.createElement("li"); li.append(span("ip", b.ip), span("kind " + b.kind, b.kind === "permanent" ? "PERMANENT" : "TIMED, UNTIL " + timeOf(b.expires)));
       if (allowed.includes(b.ip)) li.append(span("allowed ok", "ALLOWED ANYWAY")); else li.append(actBtn("ALLOW", "ok", () => allowIp(b.ip)));
+      if (b.kind === "permanent") li.append(actBtn("UNBLOCK", "", () => unblockIp(b.ip)));
+      else if (!allowed.includes(b.ip)) li.append(actBtn("BLOCK", "", () => blockIp(b.ip)));
       ul.appendChild(li); });
     $("c-blocked").textContent = bl.length;
   }
@@ -196,7 +220,7 @@
     // render only what is on screen (plus the cheap bits), the rest on page switch
     if (page === "status") { renderLines(d.lines); renderCharts(d); }
     const allowed = d.allowlist || [];
-    if (page === "callers") renderCallers(d.history, allowed);
+    if (page === "callers") renderCallers(d.history, allowed, d.blocklist);
     if (page === "traffic") renderTraffic(d);
     renderBlocklist(d.blocklist, allowed); renderAllowlist(allowed); renderEvents(d.events);
     $("fkeys").querySelector('[data-f="F8"]').disabled = !d.lines.some((l) => l.state === "connected");
@@ -225,7 +249,7 @@
     if (window.__TCPSER_SNAPSHOT__) { msg("SNAPSHOT: ACTION NOT SENT", "err"); return; }
     try {
       const r = await fetch(path, { method: "POST", headers: { "X-Requested-With": "tcpser" } });
-      if (!r.ok) throw new Error(r.status + " " + r.statusText);
+      if (!r.ok) throw new Error((await r.text()).trim() || (r.status + " " + r.statusText));
       msg(okText); refresh();
     } catch (e) { msg("ACTION FAILED: " + e.message, "err"); }
   }

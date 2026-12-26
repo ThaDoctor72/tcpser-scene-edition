@@ -89,6 +89,8 @@ const opt_desc OPTS[] = {
 
   { 'w', "watchdog", OPT_ARG, "SECONDS", G_LIMITS, "BBS watchdog [120, 0=off, max 600]",
     "BBS watchdog: toggle DTR if the BBS does not re-arm after a disconnect (default 120 s, 0 = off, max 600).", NULL, 1 },
+  { LO_RECOVERY_TIME, "recovery-time", OPT_ARG, "SECONDS", G_LIMITS, "post-disconnect busy interval [0, max 600]",
+    "Hold each modem unavailable to incoming callers after a session ends (default 0 s, max 600).", "TCPSER_RECOVERY_TIME", 0 },
   { LO_ANSWER_TIMEOUT, "answer-timeout", OPT_ARG, "SECONDS", G_LIMITS, "how long the BBS may take to answer RING [10]",
     "How long the BBS may take to answer a ringing call before the caller gets the no-answer screen (default 10 s, max 120). With `S0=n` auto-answer the wait is extended to cover `n` rings.", NULL, 1 },
   { 'm', "max-session", OPT_ARG, "MINUTES", G_LIMITS, "max session time [0=unlimited]",

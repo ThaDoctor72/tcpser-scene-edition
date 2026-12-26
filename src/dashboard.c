@@ -124,9 +124,9 @@ static const char *fmt_clock(time_t t, char *buf, int sz) {
   strftime(buf, sz, "%H:%M:%S", &tmb); return buf;
 }
 static const char *result_str(int r) {
-  switch(r) { case 0: return "BLOCKED"; case 1: return "GATE FAIL"; case 2: return "GATE PASS"; case 3: return "CONNECTED"; default: return "?"; }
+  switch(r) { case 0: return "BLOCKED"; case 1: return "GATE FAIL"; case 2: return "GATE PASS"; case 3: return "CONNECTED"; case 4: return "BUSY"; case 5: return "MAINTENANCE"; default: return "?"; }
 }
-static int result_color(int r) { return r == 3 || r == 2 ? TC_OK : r == 1 ? TC_WARN : TC_BAD; }
+static int result_color(int r) { return r == 3 || r == 2 ? TC_OK : (r == 1 || r == 4) ? TC_WARN : TC_BAD; }
 /* a traffic byte as text: 7-bit, lowercase folded to uppercase (PETSCII set 1), controls as '.' */
 static char text_byte(unsigned char c) {
   c &= 0x7f;
@@ -434,7 +434,7 @@ static void draw_sources(int top, int left, int h, int w) {
     dash_history_entry_t *e = &g_dash.history[(g_dash.history_head - 1 - r + DASH_HISTORY_LINES) % DASH_HISTORY_LINES];
     int k = 0; for(; k < ns; k++) if(strncmp(s[k].ip, e->ip, sizeof(s[k].ip) - 1) == 0) break;
     if(k == ns) { snprintf(s[ns].ip, sizeof(s[ns].ip), "%.19s", e->ip); s[ns].n = s[ns].bad = s[ns].ok = 0; ns++; }
-    s[k].n++; if(e->result >= 2) s[k].ok++; else s[k].bad++;
+    s[k].n++; if(e->result == 2 || e->result == 3) s[k].ok++; else s[k].bad++;
   }
   for(int a = 0; a < ns; a++) for(int b = a + 1; b < ns; b++) if(s[b].n > s[a].n) { __typeof__(s[0]) t = s[a]; s[a] = s[b]; s[b] = t; }
   tui_put(top + 1, left + 2, TC_HEAD, "ADDRESS          CALLS");
@@ -549,7 +549,7 @@ static void draw_session(int top, int left, int h, int w) {
     int cnt = g_dash.history_count < DASH_HISTORY_LINES ? g_dash.history_count : DASH_HISTORY_LINES;
     for(int r = 0; r < cnt && !last; r++) {
       const dash_history_entry_t *e = &g_dash.history[(g_dash.history_head - 1 - r + DASH_HISTORY_LINES) % DASH_HISTORY_LINES];
-      if(e->result >= 2) last = e;
+      if(e->result == 2 || e->result == 3) last = e;
     }
     if(last) {
       long ago = (long)(time(NULL) - last->connect_time) - last->duration; if(ago < 0) ago = 0;
@@ -733,7 +733,7 @@ static void draw_callers_box(int top, int left, int h, int w) {
     put_clip(row, left + 11, allowlist_has(e->ip) ? TC_OK : TC_VALUE, line, right);
     snprintf(line, sizeof(line), "%-10s", result_str(e->result));
     put_clip(row, left + 28, result_color(e->result), line, right);
-    if(e->result >= 2) {
+    if(e->result == 2 || e->result == 3) {
       put_clip(row, left + 39, TC_VALUE, fmt_dur(e->duration, b1, sizeof(b1)), right);
       snprintf(line, sizeof(line), "%6s", fmt_bytes((unsigned long)e->bytes_in, b2, sizeof(b2)));
       put_clip(row, left + 45, TC_ACCENT, line, right);
@@ -1278,6 +1278,32 @@ void dashboard_stat_connection(const char *ip) {
   (void)ip;
 }
 
+/* Busy callers never acquire a modem line; record them immediately. */
+static void dashboard_stat_unavailable(const char *ip, int result, int new_attempt) {
+  pthread_mutex_lock(&dash_mutex);
+  if(new_attempt) {
+    g_dash.total_connections++;
+    g_dash.last_attempt = time(NULL);
+  }
+  if(g_dash.enabled) {
+    if(new_attempt) series_call();
+    dash_history_entry_t *h = &g_dash.history[g_dash.history_head];
+    memset(h, 0, sizeof(*h));
+    snprintf(h->ip, sizeof(h->ip), "%s", ip ? ip : "?");
+    h->connect_time = h->disconnect_time = time(NULL);
+    h->result = result;
+    g_dash.history_head = (g_dash.history_head + 1) % DASH_HISTORY_LINES;
+    if(g_dash.history_count < DASH_HISTORY_LINES) g_dash.history_count++;
+    render();
+  }
+  pthread_mutex_unlock(&dash_mutex);
+}
+
+void dashboard_stat_busy(const char *ip) { dashboard_stat_unavailable(ip, 4, 1); }
+void dashboard_stat_maintenance(const char *ip, int new_attempt) {
+  dashboard_stat_unavailable(ip, 5, new_attempt);
+}
+
 void dashboard_stat_blocked(const char *ip) {
   pthread_mutex_lock(&dash_mutex);
   g_dash.blocked++;
@@ -1286,7 +1312,7 @@ void dashboard_stat_blocked(const char *ip) {
   series_fail();
   dash_history_entry_t *h = &g_dash.history[g_dash.history_head];
   snprintf(h->ip, sizeof(h->ip), "%s", ip ? ip : "?");
-  h->connect_time = time(NULL); h->duration = 0; h->result = 0; h->bytes_in = 0; h->bytes_out = 0;
+  h->connect_time = h->disconnect_time = time(NULL); h->duration = 0; h->result = 0; h->bytes_in = 0; h->bytes_out = 0;
   g_dash.history_head = (g_dash.history_head + 1) % DASH_HISTORY_LINES;
   if(g_dash.history_count < DASH_HISTORY_LINES) g_dash.history_count++;
   render();
@@ -1301,7 +1327,7 @@ void dashboard_stat_gate(int passed, const char *ip) {
     series_fail();
     dash_history_entry_t *h = &g_dash.history[g_dash.history_head];
     snprintf(h->ip, sizeof(h->ip), "%s", ip ? ip : "?");
-    h->connect_time = time(NULL); h->duration = 0; h->result = 1; h->bytes_in = 0; h->bytes_out = 0;
+    h->connect_time = h->disconnect_time = time(NULL); h->duration = 0; h->result = 1; h->bytes_in = 0; h->bytes_out = 0;
     g_dash.history_head = (g_dash.history_head + 1) % DASH_HISTORY_LINES;
     if(g_dash.history_count < DASH_HISTORY_LINES) g_dash.history_count++;
   }
@@ -1540,6 +1566,12 @@ void dashboard_load_stats(const char *path) {
         g_dash.history_count++;
       }
     }
+  }
+  /* Saved newest-first; restore oldest-first in the ring. */
+  for(int i = 0, j = g_dash.history_count - 1; i < j; i++, j--) {
+    dash_history_entry_t tmp = g_dash.history[i];
+    g_dash.history[i] = g_dash.history[j];
+    g_dash.history[j] = tmp;
   }
   pthread_mutex_unlock(&dash_mutex);
   fclose(f);

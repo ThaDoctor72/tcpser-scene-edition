@@ -9,6 +9,8 @@
 #define CONNLOG_CONNECTED  "CONNECTED"
 #define CONNLOG_NO_ANSWER  "NO_ANSWER"
 #define CONNLOG_HANGUP     "HANGUP"
+#define CONNLOG_MAINTENANCE "MAINTENANCE"
+#define CONNLOG_BUSY       "BUSY"
 
 void connlog_init(const char *path);
 void connlog_set_path(const char *path);      /* remember only, no file I/O (check mode) */

@@ -145,7 +145,7 @@ static void iso_time(time_t t, char *out, size_t sz) {
  * JSON status document
  * ------------------------------------------------------------------------- */
 static const char *result_name(int r) {
-  switch(r) { case 0: return "BLOCKED"; case 1: return "GATE_FAIL"; case 2: return "GATE_PASS"; case 3: return "CONNECTED"; default: return "UNKNOWN"; }
+  switch(r) { case 0: return "BLOCKED"; case 1: return "GATE_FAIL"; case 2: return "GATE_PASS"; case 3: return "CONNECTED"; case 4: return "BUSY"; case 5: return "MAINTENANCE"; default: return "UNKNOWN"; }
 }
 
 static void build_status_json(jbuf_t *b) {
@@ -171,7 +171,14 @@ static void build_status_json(jbuf_t *b) {
     if(!first) jb_raw(b, ",");
     first = 0;
     jb_printf(b, "{\"id\":%d,\"device\":", i); jb_qstr(b, l->device);
-    jb_printf(b, ",\"speed\":%d,\"state\":\"%s\",\"peer\":", l->speed, l->connected ? "connected" : "idle");
+    modem_config *c = (modem_config *)l->cfg;
+    long long remaining = c ? c->recovery_until_ms - mono_ms() : 0;
+    int maintenance = c && c->maintenance;
+    int occupied = c && (c->line_data.is_connected || c->dial_pending || c->gate_pending);
+    int offline = c && c->is_off_hook && !occupied;
+    int recovering = !l->connected && !maintenance && !offline && remaining > 0;
+    jb_printf(b, ",\"maintenance\":%s,\"offline\":%s,\"occupied\":%s", maintenance ? "true" : "false", offline ? "true" : "false", occupied ? "true" : "false");
+    jb_printf(b, ",\"speed\":%d,\"state\":\"%s\",\"recovery_s\":%d,\"peer\":", l->speed, l->connected ? "connected" : maintenance ? "maintenance" : offline ? "offline" : recovering ? "recovery" : "idle", recovering ? (int)((remaining + 999) / 1000) : 0);
     jb_qstr(b, l->connected ? l->peer_ip : NULL);
     if(l->connected) { iso_time(l->session_start, ts, sizeof(ts)); jb_printf(b, ",\"since\":\"%s\",\"session_s\":%ld", ts, (long)(now - l->session_start)); }
     else jb_raw(b, ",\"since\":null,\"session_s\":0");
@@ -192,13 +199,23 @@ static void build_status_json(jbuf_t *b) {
   jb_printf(b, "\"stats\":{\"total_connections\":%lu,\"dropped\":%lu,\"blocked\":%lu,\"gate_pass\":%lu,\"gate_fail\":%lu,\"bytes_in\":%lu,\"bytes_out\":%lu},",
             g_dash.total_connections, g_dash.blocked, g_dash.blocked, g_dash.gate_pass, g_dash.gate_fail, g_dash.bytes_in, g_dash.bytes_out);
 
-  /* history, newest first */
+  /* Active lines first, then completed history; never persist live rows. */
   jb_raw(b, "\"history\":[");
+  int history_first = 1;
+  for(int i = 0; i < DASH_MAX_LINES; i++) {
+    dash_line_t *l = &g_dash.lines[i];
+    if(!l->inited || !l->connected || !l->peer_ip[0]) continue;
+    iso_time(l->session_start, ts, sizeof(ts));
+    jb_printf(b, "%s{\"time\":\"%s\",\"ip\":", history_first ? "" : ",", ts); jb_qstr(b, l->peer_ip);
+    jb_printf(b, ",\"result\":\"ONLINE\",\"duration\":%ld,\"bytes_in\":%lu,\"bytes_out\":%lu}", (long)(now - l->session_start), l->bytes_in, l->bytes_out);
+    history_first = 0;
+  }
   for(int i = 0; i < g_dash.history_count && i < DASH_HISTORY_LINES; i++) {
     int idx = (g_dash.history_head - 1 - i + DASH_HISTORY_LINES) % DASH_HISTORY_LINES;
     dash_history_entry_t *h = &g_dash.history[idx];
     iso_time(h->connect_time, ts, sizeof(ts));
-    jb_printf(b, "%s{\"time\":\"%s\",\"ip\":", i ? "," : "", ts); jb_qstr(b, h->ip);
+    jb_printf(b, "%s{\"time\":\"%s\",\"ip\":", history_first ? "" : ",", ts); jb_qstr(b, h->ip);
+    history_first = 0;
     jb_printf(b, ",\"result\":\"%s\",\"duration\":%d,\"bytes_in\":%d,\"bytes_out\":%d}", result_name(h->result), h->duration, h->bytes_in, h->bytes_out);
   }
   jb_raw(b, "],");
@@ -295,7 +312,7 @@ static const char *status_text(int code) {
   switch(code) {
     case 200: return "OK"; case 204: return "No Content"; case 302: return "Found"; case 304: return "Not Modified";
     case 400: return "Bad Request"; case 401: return "Unauthorized"; case 403: return "Forbidden"; case 404: return "Not Found";
-    case 405: return "Method Not Allowed"; case 503: return "Service Unavailable"; default: return "Error";
+    case 405: return "Method Not Allowed"; case 409: return "Conflict"; case 503: return "Service Unavailable"; default: return "Error";
   }
 }
 
@@ -498,7 +515,7 @@ static void handle_request(int fd) {
       snprintf(extra, sizeof(extra), "ETag: %s\r\n", etag);
       send_response(fd, 304, a->ctype, extra, "", 0); close(fd); return;
     }
-    snprintf(extra, sizeof(extra), "ETag: %s\r\nCache-Control: %s\r\n", etag, strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0 ? "no-cache" : "max-age=3600");
+    snprintf(extra, sizeof(extra), "ETag: %s\r\nCache-Control: %s\r\n", etag, "no-cache");
     send_response(fd, 200, a->ctype, extra, (const char *)a->data, (size_t)a->len);
     close(fd); return;
   }
@@ -534,7 +551,33 @@ static void handle_request(int fd) {
     char xrw[32];
     if(!header_get(buffer, "X-Requested-With", xrw, sizeof(xrw)) || strcmp(xrw, "tcpser") != 0) { send_text(fd, 403, "Forbidden"); close(fd); return; }
     if(!same_origin_post(buffer)) { send_text(fd, 403, "Forbidden: cross-site request"); close(fd); return; }
-    int line;
+    int line, end = 0;
+    char action[32];
+    if(sscanf(path, "/api/line/%d/%31[a-z]%n", &line, action, &end) == 2 &&
+       path[end] == '\0' && (!strcmp(action, "offline") || !strcmp(action, "online") ||
+       !strcmp(action, "maintenance") || !strcmp(action, "resume"))) {
+      modem_config *c = NULL;
+      dashboard_lock();
+      if(line >= 0 && line < DASH_MAX_LINES && g_dash.lines[line].inited)
+        c = (modem_config *)g_dash.lines[line].cfg;
+      dashboard_unlock();
+      if(!c) { send_text(fd, 404, "No such line"); close(fd); return; }
+      if(!strcmp(action, "maintenance") || !strcmp(action, "resume")) {
+        int enabled = !strcmp(action, "maintenance");
+        if(maintenance_set(c, enabled) != 0) {
+          send_text(fd, 500, "Cannot save maintenance mode"); close(fd); return;
+        }
+        dashboard_note("Line %d maintenance %s", line, enabled ? "enabled" : "cleared");
+      } else {
+        if(c->maintenance || c->line_data.is_connected || c->dial_pending || c->gate_pending) {
+          send_text(fd, 409, "Line is occupied or in maintenance"); close(fd); return;
+        }
+        if(writePipe(c->mp[1][1], !strcmp(action, "offline") ? MSG_OFFLINE : MSG_ONLINE) != 1) {
+          send_text(fd, 500, "Cannot send modem command"); close(fd); return;
+        }
+      }
+      send_text(fd, 200, "{\"ok\":true}"); close(fd); return;
+    }
     if(sscanf(path, "/api/line/%d/hangup", &line) == 1 && strstr(path, "/hangup")) {
       extern dashboard_state_t g_dash;
       modem_config *c = NULL;
@@ -550,6 +593,19 @@ static void handle_request(int fd) {
       int cleared = blocklist_unblock_all_timed();
       dashboard_note("web: cleared %d timed block(s)", cleared);
       char msg[64]; snprintf(msg, sizeof(msg), "{\"ok\":true,\"cleared\":%d}", cleared);
+      send_response(fd, 200, "application/json; charset=utf-8", NULL, msg, strlen(msg)); close(fd); return;
+    }
+    /* Persistent blocklist: same authenticated POST guards as allowlist. */
+    if(strncmp(path, "/api/block/", 11) == 0 || strncmp(path, "/api/unblock/", 13) == 0) {
+      int add = path[5] == 'b';
+      const char *ip = path + (add ? 11 : 13);
+      int rc = add ? blocklist_add(ip) : blocklist_remove(ip);
+      if(rc == -1) { send_text(fd, 400, "Not an IPv4 address"); close(fd); return; }
+      if(rc == -3) { send_text(fd, 400, "Blocklist is full"); close(fd); return; }
+      if(rc == -4) { send_text(fd, 400, "Remove this IP from the allowlist first"); close(fd); return; }
+      if(rc < 0) { send_text(fd, 500, "Cannot write the blocklist file"); close(fd); return; }
+      if(rc == 0) dashboard_note(add ? "web: %s permanently blocked" : "web: %s unblocked", ip);
+      char msg[64]; snprintf(msg, sizeof(msg), "{\"ok\":true,\"changed\":%s}", rc == 0 ? "true" : "false");
       send_response(fd, 200, "application/json; charset=utf-8", NULL, msg, strlen(msg)); close(fd); return;
     }
     /* allowlist: /api/allow/<ipv4> and /api/unallow/<ipv4>. An allowed address

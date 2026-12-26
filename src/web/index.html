@@ -80,8 +80,8 @@
 <!-- ===================== F3 CALLERS ===================== -->
 <div class="page" data-page="callers" hidden>
 <section class="scr tall" aria-labelledby="t-call" data-c="tur">
-  <h2 class="scrt" id="t-call"><span class="hi">RECENT CALLERS</span> <span class="dim">NEWEST FIRST</span></h2>
-  <div class="cols"><pre class="rec hdr" aria-hidden="true">TIME     DATE       CALLER           RESULT        DUR     IN      OUT  ALLOWLIST</pre>
+  <h2 class="scrt" id="t-call"><span class="hi">RECENT CALLERS</span> <span class="dim">ACTIVE FIRST / RECENT HISTORY</span></h2>
+  <div class="cols"><pre class="rec hdr" aria-hidden="true">TIME     DATE       CALLER           RESULT        DUR     IN      OUT  IP ACTIONS</pre>
   <div id="callers"></div>
   <p class="empty" id="callers-empty">NO CALLS YET</p></div>
 </section>
@@ -109,6 +109,11 @@
 <div class="two">
   <section class="scr" aria-labelledby="t-blk" data-c="red">
     <h2 class="scrt" id="t-blk"><span class="hi">BLOCKLIST</span> <span class="dim num" id="block-count"></span></h2>
+    <form class="entry" id="block-form" autocomplete="off">
+      <label class="lbl" for="block-ip">BLOCK IP</label>
+      <input id="block-ip" name="ip" type="text" inputmode="decimal" maxlength="15" placeholder="___.___.___.___" spellcheck="false">
+      <button type="submit" class="act">ENTER=BLOCK</button>
+    </form>
     <ul class="list tall" id="blocklist"></ul>
     <p class="empty" id="block-empty">NOTHING BLOCKED</p>
   </section>

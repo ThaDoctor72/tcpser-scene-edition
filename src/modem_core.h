@@ -109,6 +109,7 @@ typedef struct modem_config {
   _Atomic int conn_type;      /* read by ip_thread and main without the bridge thread's knowledge */
   time_t conn_established;  /* time connection was established (for DTR grace) */
   int is_ringing;
+  _Atomic int maintenance;   /* operator-only incoming-call override */
   _Atomic int is_off_hook;    /* main thread routes calls on it */
   int dsr_active;
   int force_dsr;
@@ -140,6 +141,8 @@ typedef struct modem_config {
   _Atomic int s[100];         /* s[0] (auto-answer) is read by the main thread's router */
   int break_len;
   int disconnect_delay;
+  int recovery_seconds;       /* configured once before threads start */
+  _Atomic long long recovery_until_ms; /* monotonic deadline, per modem */
   char crlf[3];
 
   // DTR behavior (&D0/&D1/&D2):

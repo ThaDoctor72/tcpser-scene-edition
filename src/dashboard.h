@@ -4,7 +4,7 @@
 #include <time.h>
 
 #define DASH_TRAFFIC_LINES 16
-#define DASH_HISTORY_LINES 12
+#define DASH_HISTORY_LINES 100
 #define DASH_MAX_LINES     16    /* modem lines tracked individually */
 #define DASH_EVENTS        16    /* system events ring (web "Events" panel) */
 
@@ -40,7 +40,7 @@ typedef struct {
   time_t connect_time;
   time_t disconnect_time;
   int    duration;
-  int    result;        /* 0=blocked, 1=gate_fail, 2=gate_pass, 3=connected */
+  int    result;        /* 0=blocked, 1=gate_fail, 2=gate_pass, 3=connected, 4=busy, 5=maintenance */
   int    bytes_in;
   int    bytes_out;
 } dash_history_entry_t;
@@ -131,6 +131,8 @@ void dashboard_note_deferred(const char *text);   /* never blocks on the dashboa
 void dashboard_thread_line(int idx);              /* this thread carries the traffic of line idx */
 void dashboard_stat_connection(const char *ip);
 void dashboard_stat_blocked(const char *ip);
+void dashboard_stat_busy(const char *ip);
+void dashboard_stat_maintenance(const char *ip, int new_attempt);
 void dashboard_stat_gate(int passed, const char *ip);
 void dashboard_connection_closed(void);
 /* locked snapshot of the lifetime counters (SIGUSR1 dump) */

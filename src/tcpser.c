@@ -25,6 +25,7 @@
 #include "analyzer.h"
 #include "dashboard.h"
 #include "webserver.h"
+#include "connlog.h"
 
 const char MDM_BUSY[] = "BUSY\n";
 
@@ -194,6 +195,7 @@ int main(int argc, char *argv[]) {
     }
     exit(analyzer_run(cfg[0].dce_data.tty, cfg[0].dce_data.port_speed));
   }
+  for(i = 0; i < modem_count; i++) maintenance_load(&cfg[i]);
   /* Create server sockets for all configured ports */
   for(i = 0; i < port_count; i++) {
     ports[i].socket = ip_init_server_conn(ports[i].addr, ports[i].port);
@@ -317,8 +319,9 @@ int main(int argc, char *argv[]) {
           // first try for a modem assigned to this port that is listening.
           for(int m = 0; m < ports[port_idx].modem_count; m++) {
             i = ports[port_idx].modem_list[m];
-            if(cfg[i].s[0] != 0 && cfg[i].is_off_hook == FALSE
+            if(!cfg[i].maintenance && cfg[i].s[0] != 0 && cfg[i].is_off_hook == FALSE
                && cfg[i].line_data.is_connected == FALSE
+               && cfg[i].recovery_until_ms <= mono_ms()
                && (cfg[i].dce_data.is_ip232 || cfg[i].dce_data.is_connected)) {
               // send signal to pipe saying pick up...
               LOG(LOG_DEBUG, "Routing %s to listening modem #%d", ports[port_idx].name, i);
@@ -332,8 +335,9 @@ int main(int argc, char *argv[]) {
           if(!accept_pending) {
             for(int m = 0; m < ports[port_idx].modem_count; m++) {
               i = ports[port_idx].modem_list[m];
-              if(cfg[i].is_off_hook == FALSE
+              if(!cfg[i].maintenance && cfg[i].is_off_hook == FALSE
                  && cfg[i].line_data.is_connected == FALSE
+               && cfg[i].recovery_until_ms <= mono_ms()
                  && (cfg[i].dce_data.is_ip232 || cfg[i].dce_data.is_connected)) {
                 // send signal to pipe saying pick up...
                 LOG(LOG_DEBUG, "Routing %s to available modem #%d", ports[port_idx].name, i);
@@ -347,8 +351,29 @@ int main(int argc, char *argv[]) {
           if(!accept_pending) {
             LOG(LOG_DEBUG, "No available modems for %s, send busy and close", ports[port_idx].name);
             // no connections.., accept and print error
-            cSocket = ip_accept(ports[port_idx].socket);
-            if(cSocket > -1) busy_caller(cSocket, all_busy);
+            char peer_ip[64] = {0};
+            cSocket = ip_accept_ex(ports[port_idx].socket, peer_ip, sizeof(peer_ip));
+            if(cSocket > -1) {
+              /* In a shared hunt group, only report maintenance if every
+               * assigned modem is in maintenance; otherwise retain BUSY. */
+              modem_config *maint = NULL;
+              int all_maintenance = ports[port_idx].modem_count > 0;
+              for(int m = 0; m < ports[port_idx].modem_count; m++) {
+                modem_config *c = &cfg[ports[port_idx].modem_list[m]];
+                if(!c->maintenance) all_maintenance = 0;
+                else if(!maint) maint = c;
+              }
+              if(all_maintenance && maint) {
+                dashboard_stat_maintenance(peer_ip, 1);
+                connlog_event(peer_ip, CONNLOG_MAINTENANCE);
+                maintenance_screen(maint, cSocket);
+                close(cSocket);
+              } else {
+                dashboard_stat_busy(peer_ip);
+                connlog_event(peer_ip, CONNLOG_BUSY);
+                busy_caller(cSocket, all_busy);
+              }
+            }
           }
         }
         break;  /* Only handle one port per loop iteration */

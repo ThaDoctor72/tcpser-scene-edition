@@ -35,6 +35,44 @@
 
 const char MDM_NO_ANSWER[] = "NO ANSWER\n";
 
+/* One marker per configured line (in the runtime directory, like the
+ * allowlist). Never touch the flag from AT commands or watchdog resets. */
+static pthread_mutex_t maintenance_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void maintenance_path(modem_config *cfg, char *path, size_t size) {
+  snprintf(path, size, "tcpser.maintenance.%d", cfg->idx);
+}
+
+void maintenance_load(modem_config *cfg) {
+  char path[64];
+  struct stat st;
+  maintenance_path(cfg, path, sizeof(path));
+  if(stat(path, &st) == 0) cfg->maintenance = 1;
+  else if(errno != ENOENT) {
+    cfg->maintenance = 1;  /* cannot confirm marker is absent: fail closed */
+    LOG(LOG_WARN, "Cannot inspect %s; line remains in maintenance", path);
+  }
+}
+
+int maintenance_set(modem_config *cfg, int enabled) {
+  char path[64];
+  int rc = 0;
+  maintenance_path(cfg, path, sizeof(path));
+  pthread_mutex_lock(&maintenance_mutex);
+  if(enabled) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+    if(fd >= 0) close(fd);
+    else if(errno != EEXIST) rc = -1;
+  } else if(unlink(path) != 0 && errno != ENOENT) rc = -1;
+  if(rc == 0) cfg->maintenance = enabled;
+  pthread_mutex_unlock(&maintenance_mutex);
+  return rc;
+}
+
+void maintenance_screen(modem_config *cfg, int fd) {
+  if(!cfg->no_answer[0] || writeFile(cfg->no_answer, fd) != 0)
+    ip_write(fd, (unsigned char *)MDM_NO_ANSWER, strlen(MDM_NO_ANSWER));
+}
+
 /* --- Simple IP-based gate fail blocklist (in-memory) -------------------- */
 #ifndef INET_ADDRSTRLEN
 #define INET_ADDRSTRLEN 16
@@ -282,24 +320,22 @@ static ip_block_t* find_or_alloc_ip(const char *ip);
  * was not already permanent in memory (which mirrors the file), so the file is
  * not re-read to look for duplicates: that made every new ban cost a full scan
  * of a file that a botnet can grow without limit. */
-static void blocklist_append_ip(const char *ip) {
-  if(!ip || !ip[0]) return;
-
-  int wfd = open(blocklist_path(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-  if(wfd < 0) return;
-  set_cloexec(wfd);
-  if(flock(wfd, LOCK_EX) != 0) {
-    close(wfd);
-    return;
+static int blocklist_append_ip(const char *ip) {
+  int fd = open(blocklist_path(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  if(fd < 0) return -2;
+  int rc = 0;
+  if(flock(fd, LOCK_EX) != 0) rc = -2;
+  else {
+    char last = '\n', line[INET_ADDRSTRLEN + 2];
+    off_t size = lseek(fd, 0, SEEK_END);
+    if(size < 0 || (size > 0 && pread(fd, &last, 1, size - 1) != 1)) rc = -2;
+    else {
+      int n = snprintf(line, sizeof(line), "%s%s\n", last == '\n' ? "" : "\n", ip);
+      if(write(fd, line, (size_t)n) != n) rc = -2;
+    }
   }
-  FILE *f = fdopen(wfd, "a");
-  if(!f) {
-    close(wfd);
-    return;
-  }
-  fprintf(f, "%s\n", ip);
-  fflush(f);
-  fclose(f); /* also closes wfd */
+  if(close(fd) != 0) rc = -2;
+  return rc;
 }
 
 static void blocklist_load_if_needed(void) {
@@ -321,6 +357,8 @@ static void blocklist_load_if_needed(void) {
   if(g_blocklist_mtime != 0 && st.st_mtime == g_blocklist_mtime) {
     return;
   }
+  FILE *f = fopen(blocklist_path(), "r");
+  if(!f) return;
   g_blocklist_mtime = st.st_mtime;
 
   /* Authoritative reload: clear permanent flags before re-reading file. */
@@ -329,9 +367,6 @@ static void blocklist_load_if_needed(void) {
       g_blocks[i].permanent = FALSE;
     }
   }
-
-  FILE *f = fopen(blocklist_path(), "r");
-  if(!f) return;
 
   char line[256];
   int skipped = 0;
@@ -401,6 +436,87 @@ static ip_block_t* find_or_alloc_ip(const char *ip) {
   return &g_blocks[free_i];
 }
 
+/* Manual edits and automatic permanent bans share g_blocks_mutex. */
+int blocklist_add(const char *ip) {
+  if(!is_ipv4(ip)) return -1;
+  if(allowlist_has(ip)) return -4;
+  int rc = 0;
+  pthread_mutex_lock(&g_blocks_mutex);
+  ensure_blocks_init();
+  g_blocklist_last_check = g_blocklist_mtime = 0;
+  blocklist_load_if_needed();
+  ip_block_t *e = find_or_alloc_ip(ip);
+  if(!e) rc = -3;
+  else if(e->permanent) rc = 1;
+  else if((rc = blocklist_append_ip(ip)) == 0) {
+    e->permanent = TRUE;
+    e->blocked_until = 0;
+    e->fails = e->fast_hits = 0;
+  }
+  pthread_mutex_unlock(&g_blocks_mutex);
+  return rc;
+}
+
+int blocklist_remove(const char *ip) {
+  if(!is_ipv4(ip)) return -1;
+  int rc = 1;
+  pthread_mutex_lock(&g_blocks_mutex);
+  ensure_blocks_init();
+  g_blocklist_last_check = g_blocklist_mtime = 0;
+  blocklist_load_if_needed();
+  const char *path = blocklist_path();
+  char tmp[600];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  FILE *in = fopen(path, "r");
+  if(!in) {
+    if(errno != ENOENT) rc = -2;
+  } else {
+    struct stat st;
+    mode_t mode = 0644;
+    if(fstat(fileno(in), &st) == 0) mode = st.st_mode & 0777;
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *out = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if(!out) {
+      if(fd >= 0) { close(fd); unlink(tmp); }
+      fclose(in);
+      rc = -2;
+    } else {
+      char *line = NULL;
+      size_t cap = 0;
+      ssize_t len;
+      while((len = getline(&line, &cap, in)) >= 0) {
+        char *key = strdup(line);
+        if(!key) { rc = -2; break; }
+        trim_line(key);
+        int match = strcmp(key, ip) == 0;
+        free(key);
+        if(match) { rc = 0; continue; }
+        if(fwrite(line, 1, (size_t)len, out) != (size_t)len) { rc = -2; break; }
+      }
+      free(line);
+      int bad = ferror(in) || !feof(in) || ferror(out);
+      if(fclose(in) != 0) bad = 1;
+      if(fchmod(fileno(out), mode) != 0) bad = 1;
+      if(fclose(out) != 0) bad = 1;
+      if(bad || rc != 0) { unlink(tmp); if(bad) rc = -2; }
+      else if(rename(tmp, path) != 0) { unlink(tmp); rc = -2; }
+    }
+  }
+  if(rc >= 0) {
+    for(int i = 0; i < g_blocks_cap; i++) {
+      if(strcmp(g_blocks[i].ip, ip) == 0 && g_blocks[i].permanent) {
+        memset(&g_blocks[i], 0, sizeof(g_blocks[i]));
+        rc = 0;
+        break;
+      }
+    }
+    g_blocklist_last_check = g_blocklist_mtime = 0;
+  }
+  pthread_mutex_unlock(&g_blocks_mutex);
+  return rc;
+}
+
 static int ip_is_blocked(const char *ip) {
   int result = FALSE;
   pthread_mutex_lock(&g_blocks_mutex);
@@ -426,8 +542,9 @@ static void ip_note_fail(const char *ip, int max_fails, int block_seconds) {
     e->permanent = TRUE;
     e->blocked_until = 0;
     e->fails = 0;
+    int saved = blocklist_append_ip(ip);
     pthread_mutex_unlock(&g_blocks_mutex);
-    blocklist_append_ip(ip); /* file I/O outside lock */
+    if(saved != 0) LOG(LOG_ERROR, "Could not persist automatic block for %s", ip);
     webhook_notify("IP_BLOCKED", ip);
     dashboard_note("blocked %s after repeated gate failures", ip);
     (void)block_seconds;
@@ -943,6 +1060,29 @@ static void baud_menu_apply(modem_config *cfg, int chosen) {
   }
 }
 
+/* Delay only the optional untrusted introduction, not the common banner.
+ * Keep telnet negotiation working and notice disconnects during the pause. */
+static int intro_wait(gate_ctx *g) {
+  const char *value = getenv("TCPSER_INTRO_DELAY");
+  char *end;
+  long seconds;
+  unsigned char out[256];
+  if(!value || !*value) return !g->cfg->gate_abort;
+  errno = 0;
+  seconds = strtol(value, &end, 10);
+  if(errno || *end || seconds < 0 || seconds > 60) {
+    LOG(LOG_WARN, "Invalid TCPSER_INTRO_DELAY (expected 0-60 seconds)");
+    return !g->cfg->gate_abort;
+  }
+  if(seconds == 0) return !g->cfg->gate_abort;
+  long long deadline = mono_ms() + seconds * 1000LL;
+  for(;;) {
+    int n = gate_read(g, deadline, out);
+    if(n == -2) return 0;
+    if(n == -1) return !g->cfg->gate_abort;
+  }
+}
+
 static void *gate_thread(void *arg) {
   gate_ctx *g = (gate_ctx *)arg;
   modem_config *cfg = g->cfg;
@@ -953,8 +1093,19 @@ static void *gate_thread(void *arg) {
   //    Every caller gets it, allowlisted or not: it is the BBS's front door.
   send_preconnect_banner(cfg);
   if(!cfg->gate_trusted) {
+    const char *intro = getenv("TCPSER_INTRO_SCREEN");
+    if(intro && *intro && !cfg->gate_abort) {
+      struct stat st;
+      if(stat(intro, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= 4096) {
+        if(!intro_wait(g)) result = GATE_GONE;
+        else {
+          LOG(LOG_INFO, "Sending custom PETSCII introduction");
+          (void)writeFile((char *)intro, g->fd);
+        }
+      } else LOG(LOG_WARN, "Invalid intro screen: %s", intro);
+    }
     // 2) optional bot gate
-    result = preconnect_gate(g);
+    if(result == GATE_PASS) result = preconnect_gate(g);
   } else if(cfg->gate_mode != 0) {
     // allowlisted: nothing to type, but the same screens in the same order.
     // A short pause first, or the granted screen wipes the banner unseen.
@@ -977,7 +1128,9 @@ static void *gate_thread(void *arg) {
 int accept_connection(modem_config *cfg) {
   LOG_ENTER();
 
-  if(cfg->line_data.is_connected == TRUE || cfg->dial_pending || cfg->gate_pending) {
+  if(cfg->maintenance || cfg->is_off_hook ||
+     cfg->line_data.is_connected == TRUE || cfg->dial_pending || cfg->gate_pending ||
+     cfg->recovery_until_ms > mono_ms()) {
     /* raced with our own state change after main picked us: leave the
      * connection queued, main will route it again */
     writePipe(cfg->mp[0][1], MSG_BUSY);
@@ -1097,6 +1250,15 @@ static void gate_finish(modem_config *cfg) {
     /* we cancelled it (operator hangup, shutdown), or the caller left during
      * the baud menu: no strike */
     LOG(LOG_INFO, "Pre-connect phase ended for %s before the call was put through", peer);
+    line_disconnect(&cfg->line_data);
+    return;
+  }
+  if(cfg->maintenance) {
+    /* The operator enabled maintenance while the pre-connect gate was running.
+     * This caller must not ring the BBS. It was already counted on accept. */
+    dashboard_stat_maintenance(peer, 0);
+    connlog_event(peer, CONNLOG_MAINTENANCE);
+    maintenance_screen(cfg, cfg->line_data.fd);
     line_disconnect(&cfg->line_data);
     return;
   }
@@ -1794,6 +1956,20 @@ void *bridge_task(void *arg) {
           case MSG_HANGUP:        // dashboard: force hangup
             LOG(LOG_INFO, "Dashboard hangup requested");
             mdm_disconnect(cfg, TRUE);
+            break;
+          case MSG_OFFLINE:
+            if(!cfg->maintenance && !cfg->line_data.is_connected &&
+               !cfg->dial_pending && !cfg->gate_pending) {
+              mdm_off_hook(cfg);
+              dashboard_note("Line %d offline (ATH1)", cfg->idx);
+            }
+            break;
+          case MSG_ONLINE:
+            if(!cfg->maintenance && !cfg->line_data.is_connected &&
+               !cfg->dial_pending && !cfg->gate_pending) {
+              mdm_hangup(cfg, FALSE, TRUE);
+              dashboard_note("Line %d on hook (ATH0)", cfg->idx);
+            }
             break;
           case MSG_RESET:         // dashboard: soft reset (AT&F equivalent)
             LOG(LOG_INFO, "Dashboard reset requested");

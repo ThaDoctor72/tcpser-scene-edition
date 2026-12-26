@@ -133,6 +133,7 @@ void print_config_summary(FILE *out, modem_config cfg[], int modem_count, port_c
   if(cfg[0].on_gate_success_script[0]) fprintf(out, "  Hook:    %s/%s\n", TCPSER_SCRIPT_DIR, cfg[0].on_gate_success_script);
   if(cfg[0].watchdog_timeout > 0) fprintf(out, "  Watch:   %ds (DTR toggle after idle disconnect)\n", cfg[0].watchdog_timeout);
   else fprintf(out, "  Watch:   disabled\n");
+  fprintf(out, "  Recovery: %ds\n", cfg[0].recovery_seconds);
   if(cfg[0].max_session_minutes > 0) fprintf(out, "  MaxTime: %d min\n", cfg[0].max_session_minutes);
   else fprintf(out, "  MaxTime: unlimited\n");
   {
@@ -243,7 +244,7 @@ int init(int argc,
         usage_error(argv[0], "%s requires an argument", optopt ? optname(optopt) : argv[optind - 1]);
         break;
       case LO_WEB_BIND: case LO_WEB_TOKEN: case LO_NAME: case LO_IP232_BIND: case LO_WEB_HOST:
-      case LO_BLOCKLIST: case LO_ALLOWLIST: case LO_PHOSPHOR:
+      case LO_BLOCKLIST: case LO_ALLOWLIST: case LO_PHOSPHOR: case LO_RECOVERY_TIME:
         setenv(opt_by_id(opt)->env, optarg, 1);
         break;
       case LO_WEB_TRAFFIC: case LO_ASCII:
@@ -611,6 +612,11 @@ int init(int argc,
     exit(EXIT_USAGE);
   }
 
+  {
+    const char *v = getenv("TCPSER_RECOVERY_TIME");
+    int seconds = v && *v ? opt_clamp(LO_RECOVERY_TIME, opt_int(argv[0], LO_RECOVERY_TIME, v), 0, 600) : 0;
+    for(int k = 0; k < i; k++) cfg[k].recovery_seconds = seconds;
+  }
   LOG(LOG_DEBUG, "Read configuration for %i serial port(s)", i);
 
   /* Configure ports: set default if none specified, assign modems */

@@ -139,6 +139,9 @@ void mdm_init_config(modem_config *cfg) {
   cfg->dial_type = 0;
   cfg->last_dial_type = 0;
   cfg->disconnect_delay = 0;
+  cfg->recovery_seconds = 0;
+  cfg->recovery_until_ms = 0;
+  cfg->maintenance = 0;
   cfg->dtr_mode = 2; // default: hang up on DTR drop (classic Hayes &D2)
 
   cfg->pre_break_delay = FALSE;
@@ -577,6 +580,10 @@ int mdm_hangup(modem_config* cfg, unsigned char force, int quiet) {
       line_abort(&cfg->line_data);
     }
   } else {
+    /* Publish before releasing the socket so the router cannot select this line.
+     * Idle ATH / ATZ commands must not restart the recovery interval. */
+    if(cfg->conn_type != MDM_CONN_NONE && cfg->recovery_seconds > 0)
+      cfg->recovery_until_ms = mono_ms() + (long long)cfg->recovery_seconds * 1000;
     /* Notify dashboard of disconnect (only if actually connected) */
     if(cfg->conn_type != MDM_CONN_NONE) {
       /* Log session end with duration and byte counts (the counts were
@@ -882,7 +889,8 @@ int mdm_parse_cmd(modem_config* cfg) {
           /* ATZ: restore the operator profile (-i / -I settings), disconnect
            * if online. Used to reset compiled-in defaults — wiping inverted
            * DCD, &C0 and &K3 — and never answered OK. */
-          if(cfg->conn_type != MDM_CONN_NONE) {
+          if(cfg->conn_type != MDM_CONN_NONE ||
+             (cfg->is_off_hook && !cfg->line_data.is_connected)) {
             mdm_hangup(cfg, FALSE, TRUE);
           }
           mdm_reset_profile(cfg);
